@@ -379,8 +379,8 @@ func (w whatsmeowService) runClient(cd *ClientData, session *connection.Session)
 	}
 
 	if cd.Instance.Jid != "" {
-		jid, parseErr := utils.ParseJID(cd.Instance.Jid)
-		if parseErr != nil || !w.clientPointer.ClaimDevice(cd.Instance.Id,session,jid.String()) {
+		jid, valid := utils.ParseJID(cd.Instance.Jid)
+		if !valid || !w.clientPointer.ClaimDevice(cd.Instance.Id,session,jid.String()) {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("Device identity invalid or already owned")
 			return
 		}

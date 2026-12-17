@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
@@ -18,6 +19,9 @@ type webhookProducer struct {
 	// durable is set by EnableDurableQueue (WEBHOOK_DURABLE_QUEUE=true). Nil:
 	// the in-memory retry below.
 	durable *durableDelivery
+	fallbackMu sync.Mutex
+	fallbackActive int
+	fallbackBytes int64
 	// inMemory replaces the in-memory retry in tests; nil runs sendWebhookWithRetry.
 	inMemory func(url string, payload []byte, userID string)
 }
@@ -44,10 +48,13 @@ func (p *webhookProducer) Produce(
 		return nil
 	}
 
+	var rejected bool
+	seen := make(map[string]bool, 2)
 	for _, url := range []string{p.url, webhookUrl} {
-		if url == "" {
+		if url == "" || seen[url] {
 			continue
 		}
+		seen[url] = true
 		if p.durable != nil && p.durable.enqueue(url, payload, userID) {
 			continue
 		}
@@ -55,10 +62,39 @@ func (p *webhookProducer) Produce(
 			p.inMemory(url, payload, userID)
 			continue
 		}
-		go p.sendWebhookWithRetry(url, payload, 5, 30*time.Second, userID)
+		if !p.reserveFallback(int64(len(payload))) {
+			rejected = true
+			continue
+		}
+		body := bytes.Clone(payload)
+		go func(destination string) {
+			defer p.releaseFallback(int64(len(body)))
+			p.sendWebhookWithRetry(destination, body, 5, 30*time.Second, userID)
+		}(url)
 	}
 
+	if rejected { return fmt.Errorf("webhook in-memory delivery capacity exceeded") }
 	return nil
+}
+
+// Bound process-local fallback; overload is reported, not silently queued.
+const maxFallbackEvents = 128
+const maxFallbackBytes = 128 * 1024 * 1024
+
+func (p *webhookProducer) reserveFallback(size int64) bool {
+	p.fallbackMu.Lock()
+	defer p.fallbackMu.Unlock()
+	if size < 0 || p.fallbackActive >= maxFallbackEvents || size > maxFallbackBytes-p.fallbackBytes { return false }
+	p.fallbackActive++
+	p.fallbackBytes += size
+	return true
+}
+
+func (p *webhookProducer) releaseFallback(size int64) {
+	p.fallbackMu.Lock()
+	defer p.fallbackMu.Unlock()
+	p.fallbackActive--
+	p.fallbackBytes -= size
 }
 
 func (p *webhookProducer) sendWebhookWithRetry(url string, body []byte, maxRetries int, retryInterval time.Duration, userID string) {

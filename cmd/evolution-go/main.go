@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"github.com/evolution-foundation/evolution-go/pkg/connection"
 	"context"
 	"database/sql"
@@ -259,6 +260,16 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 	if config.ConnectOnStartup {
 		go whatsmeowService.ConnectOnStartup(config.ClientName)
 	}
+
+	r.GET("/server/connections", func(c *gin.Context) {
+		if config.GlobalApiKey == "" || subtle.ConstantTimeCompare([]byte(c.GetHeader("apikey")), []byte(config.GlobalApiKey)) != 1 {
+			c.AbortWithStatus(http.StatusUnauthorized)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		stats := clientPointer.Stats()
+		c.JSON(http.StatusOK, gin.H{"starting": stats.Starting, "published": stats.Published, "stopping": stats.Stopping})
+	})
 
 	r.GET("/ws", func(c *gin.Context) {
 		token := c.Query("token")
