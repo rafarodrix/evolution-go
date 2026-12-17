@@ -311,8 +311,8 @@ func (i instances) Disconnect(instance *instance_model.Instance) (*instance_mode
 	defer cancel()
 	if err:=i.clientPointer.StopAndWait(ctx,instance.Id);err!=nil { return instance,err }
 	instance.Connected=false
-	instance.Events=""
-	return instance,i.instanceRepository.Update(instance)
+	instance.DisconnectReason="Disconnected by API"
+	return instance,i.instanceRepository.UpdateConnected(instance.Id,false,instance.DisconnectReason)
 }
 
 func (i instances) Logout(instance *instance_model.Instance) (*instance_model.Instance,error) {
