@@ -69,6 +69,7 @@ import (
 var devMode = flag.Bool("dev", false, "Enable development mode")
 
 var version = "0.0.0"
+var revision = "unknown"
 
 func init() {
 	// ldflags -X main.version= sets this at compile time.
@@ -135,10 +136,12 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 	// the in-memory retry.
 	if webhook_producer.DurableQueueEnabled() {
 		if err := webhook_producer.EnableDurableQueue(webhookProducer, db); err != nil {
-			logger.LogError("Durable webhook queue disabled, retrying in memory only: %v", err)
+			logger.LogError("Durable webhook queue initialization failed; retrying in memory only (check database and key configuration)")
 		} else {
 			logger.LogInfo("Durable webhook queue enabled")
 		}
+	} else {
+		logger.LogInfo("Durable webhook queue not enabled; using in-memory delivery")
 	}
 	websocketProducer := websocket_producer.NewWebsocketProducer(loggerWrapper)
 
@@ -263,7 +266,7 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 		instanceId := c.Query("instanceId")
 
 		if token != config.GlobalApiKey {
-			logger.LogError("Token inválido: %s", token)
+			logger.LogError("Invalid websocket authentication token")
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Token inválido"})
 			return
 		}
@@ -353,7 +356,7 @@ func main() {
 
 	cfg := config.Load()
 
-	logger.LogInfo("Starting Evolution GO version %s", version)
+	logger.LogInfo("Starting Evolution GO version %s (revision %s)", version, revision)
 
 	startTime := time.Now()
 

@@ -35,3 +35,5 @@ The Compose examples forward all six queue settings from the deployment environm
 ```
 
 Set the key in the deployment secret/environment store, not Git. Enable the queue only after PostgreSQL qualification and backup. A Dokploy Docker Raw deployment stores its Compose independently: merging this repository does not update that raw Compose. Apply the mapping there once, or migrate to a reviewed Git-backed Compose preserving the existing service, network, database and volumes. The example stacks are not replacements for a running production stack.
+
+Successful HTTP 2xx delivery deletes the pending row immediately (subject to successful database deletion); refused and expired rows retain scrubbed metadata for seven days. The retry delay repeats at its final value until retention expires. A non-retryable HTTP response can terminate delivery earlier.
