@@ -326,16 +326,23 @@ func (d *durableDelivery) expireOld() {
 
 // ── storage ──────────────────────────────────────────────────────
 
-type gormQueue struct{ db *gorm.DB }
+type gormQueue struct {
+	db *gorm.DB
+	cipher *queueCipher
+}
 
 func newGormQueue(db *gorm.DB) (*gormQueue, error) {
 	if db == nil {
 		return nil, errors.New("no database")
 	}
+	cipher, err := loadQueueCipher(os.Getenv("WEBHOOK_QUEUE_KEY"))
+	if err != nil {
+		return nil, err
+	}
 	if err := db.AutoMigrate(&WebhookPending{}); err != nil {
 		return nil, err
 	}
-	return &gormQueue{db: db}, nil
+	return &gormQueue{db: db, cipher: cipher}, nil
 }
 
 func (q *gormQueue) with(timeout time.Duration) (*gorm.DB, context.CancelFunc) {
@@ -346,7 +353,11 @@ func (q *gormQueue) with(timeout time.Duration) (*gorm.DB, context.CancelFunc) {
 func (q *gormQueue) Store(url, userID string, body []byte, now time.Time) (uint, error) {
 	db, cancel := q.with(storeTimeout)
 	defer cancel()
-	row := WebhookPending{URL: url, UserID: userID, Body: body, Status: statusPending, NextAt: now, CreatedAt: now}
+	sealed, err := q.cipher.seal(url, userID, body)
+	if err != nil {
+		return 0, err
+	}
+	row := WebhookPending{URL: "", UserID: userID, Body: sealed, Status: statusPending, NextAt: now, CreatedAt: now}
 	if err := db.Create(&row).Error; err != nil {
 		return 0, err
 	}
@@ -368,6 +379,11 @@ func (q *gormQueue) Lease(id uint, now, until, notBefore time.Time) (*WebhookPen
 		if err := tx.First(&row, id).Error; err != nil {
 			return err
 		}
+		destination, payload, err := q.cipher.open(row.UserID, row.Body)
+		if err != nil || row.URL != "" {
+			return errors.New("webhook queue ciphertext unavailable; inspect key or legacy rows")
+		}
+		row.URL, row.Body = destination, payload
 		acquired = true
 		return nil
 	})
