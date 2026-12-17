@@ -335,7 +335,7 @@ func newGormQueue(db *gorm.DB) (*gormQueue, error) {
 	if db == nil {
 		return nil, errors.New("no database")
 	}
-	cipher, err := loadQueueCipher(os.Getenv("WEBHOOK_QUEUE_KEY"))
+	cipher, err := loadQueueKeyring(os.Getenv("WEBHOOK_QUEUE_KEY"), os.Getenv("WEBHOOK_QUEUE_PREVIOUS_KEYS"))
 	if err != nil {
 		return nil, err
 	}
