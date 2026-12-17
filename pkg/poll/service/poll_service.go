@@ -17,6 +17,7 @@ import (
 
 // PollService define a interface para gerenciamento de votos de enquetes
 type PollService interface {
+	ReconcilePollReceipt(ctx context.Context, instanceID, chat, messageID string) error
 	GetPollOperation(ctx context.Context, instanceID,key string) (*PollOperation,error)
 	FindPollOperation(ctx context.Context, instanceID, key, fingerprint string) (*PollOperation, error)
 	ReservePollOperation(ctx context.Context, instanceID, chat, messageID, question string, options []string, maxAnswer int, key, fingerprint string) (*PollOperation, bool, error)
@@ -184,7 +185,10 @@ func (s *pollService) GetPollResults(ctx context.Context, pollMessageID string, 
 		ORDER BY voted_at ASC
 	`
 
-	rows, err := s.db.QueryContext(ctx, query, pollMessageID, instanceID)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil { return nil, err }
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, query, pollMessageID, instanceID)
 	if err != nil {
 		s.loggerWrapper.GetLogger("poll-service").LogError("[POLL] Failed to query votes: %v", err)
 		return nil, fmt.Errorf("failed to query poll votes: %w", err)
@@ -246,9 +250,10 @@ func (s *pollService) GetPollResults(ctx context.Context, pollMessageID string, 
 	// A known catalog entry identifies a poll even before its first vote.
 	var catalogCount int
 	var catalogChat string
-	if err := s.db.QueryRowContext(ctx, "SELECT count(*), COALESCE(min(chat_jid),'') FROM poll_catalog WHERE instance_id=$1 AND message_id=$2", instanceID, pollMessageID).Scan(&catalogCount,&catalogChat); err != nil { return nil,err }
+	if err := tx.QueryRowContext(ctx, "SELECT count(*), COALESCE(min(chat_jid),'') FROM poll_catalog WHERE instance_id=$1 AND message_id=$2", instanceID, pollMessageID).Scan(&catalogCount,&catalogChat); err != nil { return nil,err }
 	if catalogCount > 1 || (catalogCount == 1 && knownChat != "" && knownChat != catalogChat) { return nil, fmt.Errorf("ambiguous poll catalog scope") }
 	if knownChat == "" { knownChat = catalogChat }
+	if err := tx.Commit(); err != nil { return nil, err }
 
 	// Verificar se há votos antes de construir resultado
 	if len(votes) == 0 {

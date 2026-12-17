@@ -1613,6 +1613,19 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== MESSAGE PROCESSING COMPLETED ===== ID: %s, From: %s, Type: %s, Webhook: %v", mycli.userID, evt.Info.ID, evt.Info.Chat.String(), evt.Info.Type, doWebhook)
 	case *events.Receipt:
+		if len(evt.MessageIDs) == 0 { return }
+		// A delivered/read receipt for the exact outgoing chat and message
+		// is provider evidence of acceptance, independent of message storage.
+		if mycli.pollService != nil && evt.IsFromMe && (evt.Type == types.ReceiptTypeDelivered || evt.Type == types.ReceiptTypeRead) {
+			ctx,cancel:=context.WithTimeout(mycli.session.Context(),5*time.Second)
+			for _,id:=range evt.MessageIDs {
+				if err:=mycli.pollService.ReconcilePollReceipt(ctx,mycli.userID,evt.Chat.String(),id);err!=nil {
+					mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("Poll receipt reconciliation unavailable")
+					break
+				}
+			}
+			cancel()
+		}
 		doWebhook = true
 		postMap["event"] = "Receipt"
 

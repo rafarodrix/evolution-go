@@ -78,3 +78,13 @@ func resolveOptionHashes(options, hashes []string) ([]string,error) {
 	}
 	return result,nil
 }
+
+
+// ReconcilePollReceipt is a no-op for ordinary messages. It cannot create
+// catalog rows or change a different instance/chat's dispatch state.
+func (s *pollService) ReconcilePollReceipt(ctx context.Context, instanceID, chat, messageID string) error {
+ if s.migrationErr != nil || s.db == nil { return fmt.Errorf("poll storage unavailable") }
+ if instanceID == "" || chat == "" || messageID == "" { return fmt.Errorf("invalid poll receipt scope") }
+ _, err := s.db.ExecContext(ctx, `UPDATE poll_catalog SET dispatch_state='accepted',accepted_at=COALESCE(accepted_at,NOW()) WHERE instance_id=$1 AND chat_jid=$2 AND message_id=$3 AND dispatch_state='dispatching'`,instanceID,chat,messageID)
+ return err
+}
