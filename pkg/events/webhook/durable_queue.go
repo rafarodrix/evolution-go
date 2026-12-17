@@ -76,15 +76,17 @@ type WebhookPending struct {
 	URL         string     `gorm:"type:text;not null"`
 	UserID      string     `gorm:"type:varchar(100);index"`
 	Body        []byte     `gorm:"not null"`
-	Status      string     `gorm:"type:varchar(20);not null;default:pending;index"`
+	Status      string     `gorm:"type:varchar(20);not null;default:pending;index;index:idx_webhook_due,priority:1"`
 	Attempts    int        `gorm:"not null;default:0"`
-	NextAt      time.Time  `gorm:"not null;index"`
+	NextAt      time.Time  `gorm:"not null;index;index:idx_webhook_due,priority:2"`
 	LeasedUntil *time.Time `gorm:""`
 	LastError   string     `gorm:"type:varchar(300)"`
 	CreatedAt   time.Time  `gorm:"not null;index"`
 	// FinishedAt: when the row became refused or expired (cleanup counts from here).
 	FinishedAt *time.Time `gorm:"index"`
 }
+
+var errLeaseLost = errors.New("webhook delivery lease lost")
 
 func (WebhookPending) TableName() string { return "webhook_pending" }
 
@@ -95,9 +97,9 @@ type durableQueue interface {
 	// pending, not due yet, older than notBefore (past the retention) or already
 	// leased by someone else.
 	Lease(id uint, now, until, notBefore time.Time) (*WebhookPending, bool, error)
-	Delivered(id uint) error
-	Refused(id uint, reason string, now time.Time) error
-	Retry(id uint, attempts int, next time.Time, reason string) error
+	Delivered(id uint, lease, now time.Time) error
+	Refused(id uint, lease time.Time, reason string, now time.Time) error
+	Retry(id uint, lease, now time.Time, attempts int, next time.Time, reason string) error
 	// Due lists pending rows that can be sent now, the longest waiting first.
 	Due(now, notBefore time.Time, limit int) ([]uint, error)
 	// Expire marks pending rows older than retention as expired (returns how many)
@@ -208,15 +210,16 @@ func (d *durableDelivery) attemptReserved(id uint) {
 		d.logError("webhook", "[webhook] could not lease event %d: %v", id, err)
 		return
 	}
-	if !ok {
+	if !ok || row.LeasedUntil == nil {
 		return
 	}
+	lease := *row.LeasedUntil
 	safeURL := withoutSecret(row.URL)
 	_, statusCode, retryable, err := d.post(row.ID, row.URL, row.Body)
 	// The wait counts from the end of the attempt: a slow receiver does not eat it.
 	finished := d.now()
 	if err == nil {
-		if derr := d.queue.Delivered(id); derr != nil {
+		if derr := d.queue.Delivered(id, lease, finished); derr != nil {
 			d.logError(row.UserID, "[%s] webhook %d delivered but not removed from the queue (it may be sent again): %v", row.UserID, id, derr)
 			return
 		}
@@ -225,7 +228,7 @@ func (d *durableDelivery) attemptReserved(id uint) {
 	}
 	reason := redactError(err, row.URL)
 	if !retryable {
-		if uerr := d.queue.Refused(id, reason, finished); uerr != nil {
+		if uerr := d.queue.Refused(id, lease, reason, finished); uerr != nil {
 			d.logError(row.UserID, "[%s] webhook %d refused (status %d) but the refusal was not recorded, it will be tried again: %v", row.UserID, id, statusCode, uerr)
 			return
 		}
@@ -234,7 +237,7 @@ func (d *durableDelivery) attemptReserved(id uint) {
 	}
 	attempts := row.Attempts + 1
 	wait := d.delayFor(attempts)
-	if uerr := d.queue.Retry(id, attempts, finished.Add(wait), reason); uerr != nil {
+	if uerr := d.queue.Retry(id, lease, finished, attempts, finished.Add(wait), reason); uerr != nil {
 		d.logError(row.UserID, "[%s] webhook %d failed and the next attempt was not recorded (it is tried again when the lease ends): %v", row.UserID, id, uerr)
 		return
 	}
@@ -353,41 +356,55 @@ func (q *gormQueue) Store(url, userID string, body []byte, now time.Time) (uint,
 func (q *gormQueue) Lease(id uint, now, until, notBefore time.Time) (*WebhookPending, bool, error) {
 	db, cancel := q.with(queryTimeout)
 	defer cancel()
-	res := db.Model(&WebhookPending{}).
-		Where("id = ? AND status = ? AND next_at <= ? AND created_at >= ? AND (leased_until IS NULL OR leased_until < ?)",
-			id, statusPending, now, notBefore, now).
-		Update("leased_until", until)
-	if res.Error != nil {
-		return nil, false, res.Error
-	}
-	if res.RowsAffected == 0 {
-		return nil, false, nil
-	}
 	var row WebhookPending
-	if err := db.First(&row, id).Error; err != nil {
+	var acquired bool
+	err := db.Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&WebhookPending{}).
+			Where("id = ? AND status = ? AND next_at <= ? AND created_at >= ? AND (leased_until IS NULL OR leased_until <= ?)", id, statusPending, now, notBefore, now).
+			Update("leased_until", until)
+		if res.Error != nil || res.RowsAffected == 0 {
+			return res.Error
+		}
+		if err := tx.First(&row, id).Error; err != nil {
+			return err
+		}
+		acquired = true
+		return nil
+	})
+	if err != nil || !acquired {
 		return nil, false, err
 	}
 	return &row, true, nil
 }
 
-func (q *gormQueue) Delivered(id uint) error {
+func (q *gormQueue) Delivered(id uint, lease, now time.Time) error {
 	db, cancel := q.with(queryTimeout)
 	defer cancel()
-	return db.Delete(&WebhookPending{}, id).Error
+	return leaseResult(db.Where("id = ? AND status = ? AND leased_until = ? AND leased_until > ?", id, statusPending, lease, now).Delete(&WebhookPending{}))
 }
 
-func (q *gormQueue) Refused(id uint, reason string, now time.Time) error {
+func (q *gormQueue) Refused(id uint, lease time.Time, reason string, now time.Time) error {
 	db, cancel := q.with(queryTimeout)
 	defer cancel()
-	return db.Model(&WebhookPending{}).Where("id = ?", id).
-		Updates(map[string]interface{}{"status": statusRefused, "last_error": clip(reason), "leased_until": nil, "finished_at": now, "body": []byte{}, "url": ""}).Error
+	return leaseResult(db.Model(&WebhookPending{}).Where("id = ? AND status = ? AND leased_until = ? AND leased_until > ?", id, statusPending, lease, now).
+		Updates(map[string]interface{}{"status": statusRefused, "last_error": clip(reason), "leased_until": nil, "finished_at": now, "body": []byte{}, "url": ""}))
 }
 
-func (q *gormQueue) Retry(id uint, attempts int, next time.Time, reason string) error {
+func (q *gormQueue) Retry(id uint, lease, now time.Time, attempts int, next time.Time, reason string) error {
 	db, cancel := q.with(queryTimeout)
 	defer cancel()
-	return db.Model(&WebhookPending{}).Where("id = ?", id).
-		Updates(map[string]interface{}{"attempts": attempts, "next_at": next, "last_error": clip(reason), "leased_until": nil}).Error
+	return leaseResult(db.Model(&WebhookPending{}).Where("id = ? AND status = ? AND leased_until = ? AND leased_until > ?", id, statusPending, lease, now).
+		Updates(map[string]interface{}{"attempts": attempts, "next_at": next, "last_error": clip(reason), "leased_until": nil}))
+}
+
+func leaseResult(result *gorm.DB) error {
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errLeaseLost
+	}
+	return nil
 }
 
 func (q *gormQueue) Due(now, notBefore time.Time, limit int) ([]uint, error) {

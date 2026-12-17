@@ -48,30 +48,45 @@ func (q *fakeQueue) Lease(id uint, now, until, notBefore time.Time) (*WebhookPen
 	return &copia, true, nil
 }
 
-func (q *fakeQueue) Delivered(id uint) error {
+func (q *fakeQueue) Delivered(id uint, lease, now time.Time) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if !q.ownsLease(id, lease, now) {
+		return errLeaseLost
+	}
 	delete(q.rows, id)
 	return nil
 }
 
-func (q *fakeQueue) Refused(id uint, reason string, now time.Time) error {
+func (q *fakeQueue) Refused(id uint, lease time.Time, reason string, now time.Time) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if !q.ownsLease(id, lease, now) {
+		return errLeaseLost
+	}
 	r := q.rows[id]
+	r.Body, r.URL = nil, ""
 	r.Status, r.LastError, r.LeasedUntil, r.FinishedAt = statusRefused, reason, nil, &now
 	return nil
 }
 
-func (q *fakeQueue) Retry(id uint, attempts int, next time.Time, reason string) error {
+func (q *fakeQueue) Retry(id uint, lease, now time.Time, attempts int, next time.Time, reason string) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.retryErr != nil {
 		return q.retryErr
 	}
+	if !q.ownsLease(id, lease, now) {
+		return errLeaseLost
+	}
 	r := q.rows[id]
 	r.Attempts, r.NextAt, r.LastError, r.LeasedUntil = attempts, next, reason, nil
 	return nil
+}
+
+func (q *fakeQueue) ownsLease(id uint, lease, now time.Time) bool {
+	r := q.rows[id]
+	return r != nil && r.Status == statusPending && r.LeasedUntil != nil && r.LeasedUntil.Equal(lease) && r.LeasedUntil.After(now)
 }
 
 func (q *fakeQueue) Due(now, notBefore time.Time, limit int) ([]uint, error) {
@@ -102,8 +117,9 @@ func (q *fakeQueue) Expire(now time.Time, retention time.Duration) (int64, error
 	defer q.mu.Unlock()
 	var n int64
 	for id, r := range q.rows {
-		if r.Status == statusPending && r.CreatedAt.Before(now.Add(-retention)) {
+		if r.Status == statusPending && r.CreatedAt.Before(now.Add(-retention)) && (r.LeasedUntil == nil || !r.LeasedUntil.After(now)) {
 			r.Status, r.FinishedAt = statusExpired, &now
+			r.Body, r.URL, r.LeasedUntil = nil, "", nil
 			n++
 			continue
 		}
@@ -229,17 +245,17 @@ func TestNextAttemptCountsFromTheEndOfASlowRequest(t *testing.T) {
 	_, d := producerWithQueue(t, q)
 	start := time.Now()
 	calls := 0
-	// The request "takes" 3 minutes: the clock is read before and after it.
+	// The request "takes" 1 minute: the clock is read before and after it.
 	d.now = func() time.Time {
 		calls++
 		if calls == 1 {
 			return start
 		}
-		return start.Add(3 * time.Minute)
+		return start.Add(time.Minute)
 	}
 	id, _ := q.Store(srv.URL, "inst", []byte(`{}`), start)
 	d.attempt(id)
-	if want := start.Add(3 * time.Minute).Add(time.Minute); !q.rows[id].NextAt.Equal(want) {
+	if want := start.Add(time.Minute).Add(time.Minute); !q.rows[id].NextAt.Equal(want) {
 		t.Fatalf("the wait must start when the request ends: got %v, want %v", q.rows[id].NextAt, want)
 	}
 }
@@ -274,7 +290,14 @@ func TestFinishedRowsAreKeptSevenDaysFromWhenTheyFinished(t *testing.T) {
 	now := time.Now()
 	// Created 10 days ago, refused 2 days ago: still kept for diagnosis.
 	id, _ := q.Store("http://x", "inst", []byte(`{}`), now.Add(-10*24*time.Hour))
-	_ = q.Refused(id, "401", now.Add(-2*24*time.Hour))
+	refusedAt := now.Add(-2*24*time.Hour)
+	lease := refusedAt.Add(time.Minute)
+	if _, ok, err := q.Lease(id, refusedAt, lease, now.Add(-30*24*time.Hour)); err != nil || !ok {
+		t.Fatal("lease failed", err)
+	}
+	if err := q.Refused(id, lease, "401", refusedAt); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := q.Expire(now, 30*24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -423,5 +446,32 @@ func TestWithoutSecretHidesTokenAndUserInfo(t *testing.T) {
 	got := redactError(err, "https://user:pass@hooks.example.com/in?token=secret")
 	if strings.Contains(got, "secret") || strings.Contains(got, "pass") || !strings.Contains(got, "connection refused") {
 		t.Fatalf("the error keeps the cause without the credentials, got %q", got)
+	}
+}
+
+func TestStaleLeaseCannotFinalizeReclaimedEvent(t *testing.T) {
+	q := newFakeQueue()
+	now := time.Now()
+	id, _ := q.Store("http://x", "inst", []byte("{}"), now)
+	first := now.Add(minimumLease)
+	if _, ok, _ := q.Lease(id, now, first, now.Add(-time.Hour)); !ok {
+		t.Fatal("first lease")
+	}
+	later := first.Add(time.Second)
+	second := later.Add(minimumLease)
+	if _, ok, _ := q.Lease(id, later, second, now.Add(-time.Hour)); !ok {
+		t.Fatal("second lease")
+	}
+	if !errors.Is(q.Delivered(id, first, later), errLeaseLost) {
+		t.Fatal("stale completion accepted")
+	}
+	if !errors.Is(q.Refused(id, first, "401", later), errLeaseLost) {
+		t.Fatal("stale refusal accepted")
+	}
+	if !errors.Is(q.Retry(id, first, later, 1, later.Add(time.Minute), "503"), errLeaseLost) {
+		t.Fatal("stale retry accepted")
+	}
+	if err := q.Delivered(id, second, later); err != nil {
+		t.Fatal(err)
 	}
 }
