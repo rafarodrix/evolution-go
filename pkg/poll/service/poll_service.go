@@ -48,6 +48,7 @@ func NewPollService(db *sql.DB, loggerWrapper *logger_wrapper.LoggerManager) Pol
 
 // autoMigrate cria a tabela poll_votes se não existir
 func (s *pollService) autoMigrate() error {
+	if s.db == nil { return fmt.Errorf("poll users database unavailable") }
 	createTableSQL := `
 		CREATE TABLE IF NOT EXISTS poll_votes (
 			id VARCHAR(255) PRIMARY KEY,
@@ -86,7 +87,7 @@ func (s *pollService) autoMigrate() error {
 // SavePollVote salva um voto de enquete no banco de dados (NÃO-INVASIVO)
 func (s *pollService) SavePollVote(ctx context.Context, vote *model.PollVote) error {
 	if s.migrationErr != nil { return fmt.Errorf("poll storage unavailable") }
-	if vote == nil || vote.CompanyID == "" || vote.InstanceID == "" || vote.PollMessageID == "" || vote.PollChatJid == "" || vote.VoterJid == "" || vote.VoteMessageID == "" || vote.VotedAt.IsZero() {
+	if vote == nil || vote.InstanceID == "" || vote.PollMessageID == "" || vote.PollChatJid == "" || vote.VoterJid == "" || vote.VoteMessageID == "" || vote.VotedAt.IsZero() {
 		return fmt.Errorf("incomplete poll vote identity")
 	}
 	// A LID is not a telephone number. Only an explicit phone JID is evidence.

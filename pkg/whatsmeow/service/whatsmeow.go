@@ -1308,68 +1308,37 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		referral := extractReferralFromMessage(evt.Message)
 
-		if evt.Message.GetPollUpdateMessage() != nil {
-			fmt.Printf("[POLL DEBUG] 🎯 PollUpdateMessage detected!\n")
-			fmt.Printf("[POLL DEBUG] � BEFORE accessing evt.Info - Sender: %s, Server: %s\n", evt.Info.Sender.String(), evt.Info.Sender.Server)
-			fmt.Printf("[POLL DEBUG] 📍 BEFORE accessing evt.Info - SenderAlt: %s\n", evt.Info.SenderAlt.String())
-			fmt.Printf("[POLL DEBUG] �� mycli.WAClient is nil: %v\n", mycli.WAClient == nil)
-			if mycli.WAClient != nil {
-				fmt.Printf("[POLL DEBUG] ✅ mycli.WAClient is initialized: %s\n", mycli.WAClient.Store.ID)
-			}
-
-			decrypted, err := mycli.clientPointer[mycli.userID].DecryptPollVote(context.Background(), evt)
-			if err != nil {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to decrypt vote: %v", mycli.userID, err)
-			} else {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Selected options in decrypted vote:", mycli.userID)
-				for _, option := range decrypted.SelectedOptions {
-					mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("- %X", option)
-
+		if update := evt.Message.GetPollUpdateMessage(); update != nil && !evt.Info.IsFromMe {
+			pollKey := update.GetPollCreationMessageKey()
+			// The authenticated client and the original message key are mandatory.
+			if pollKey != nil && pollKey.GetID() != "" && mycli.WAClient != nil && mycli.pollService != nil &&
+				(pollKey.GetRemoteJID() == "" || pollKey.GetRemoteJID() == evt.Info.Chat.String()) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				decrypted, err := mycli.WAClient.DecryptPollVote(ctx, evt)
+				if err == nil && decrypted != nil {
+					pollInfo := &types.MessageInfo{ID: pollKey.GetID(), MessageSource: types.MessageSource{Chat: evt.Info.Chat}}
+					vote := poll_service.BuildPollVoteFromEvent(pollInfo, &evt.Info, decrypted, "", mycli.Instance.Id)
+					if err := mycli.pollService.SavePollVote(ctx, vote); err != nil {
+						mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Poll vote storage unavailable", mycli.userID)
+					} else {
+						// The original event carries the vote message ID and authenticated instance.
+						// Consumers must apply timestamp ordering and deduplicate independently.
+						dataMap["pollVote"] = map[string]interface{}{
+							"pollMessageId": vote.PollMessageID,
+							"pollChatJid": vote.PollChatJid,
+							"voteMessageId": vote.VoteMessageID,
+							"voterJid": vote.VoterJid,
+							"voterPhone": vote.VoterPhone,
+							"selectedOptions": vote.SelectedOptions,
+							"withdrawn": len(vote.SelectedOptions) == 0,
+							"votedAt": vote.VotedAt,
+						}
+						postMap["data"] = dataMap
+					}
+				} else {
+					mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Poll vote decryption unavailable", mycli.userID)
 				}
-
-				// NOVO: Salvar voto no banco de dados de forma NÃO-INVASIVA
-				if mycli.pollService != nil {
-					go func() {
-						defer func() {
-							if r := recover(); r != nil {
-								mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Panic ao salvar voto: %v", mycli.userID, r)
-							}
-						}()
-
-						pollKey := evt.Message.GetPollUpdateMessage().GetPollCreationMessageKey()
-						if pollKey == nil {
-							mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] PollCreationMessageKey not found", mycli.userID)
-							return
-						}
-
-						pollInfo := &types.MessageInfo{
-							ID: pollKey.GetID(),
-							MessageSource: types.MessageSource{
-								Chat: evt.Info.Chat, // Usar o chat do evento atual
-							},
-						}
-
-						// Construir modelo de voto usando helper seguro
-						// evt.Info já passou pelo JID swap, então Sender = número real
-						pollVote := poll_service.BuildPollVoteFromEvent(
-							pollInfo,
-							&evt.Info,
-							decrypted,
-							"", // CompanyID não disponível no MyClient, será vazio
-							mycli.Instance.Id,
-						)
-
-						// Salvar no banco com timeout de segurança
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						defer cancel()
-
-						if err := mycli.pollService.SavePollVote(ctx, pollVote); err != nil {
-							mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to save poll vote to database: %v", mycli.userID, err)
-						} else {
-							mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Poll vote saved to database successfully", mycli.userID)
-						}
-					}()
-				}
+				cancel()
 			}
 		}
 
@@ -2846,9 +2815,11 @@ func NewWhatsmeowService(
 	mediaStorage storage_interfaces.MediaStorage,
 	natsProducer producer_interfaces.Producer,
 	loggerWrapper *logger_wrapper.LoggerManager,
+	pollDB ...*sql.DB,
 ) WhatsmeowService {
-	// Inicializar PollService de forma segura
-	pollSvc := poll_service.NewPollService(authDB, loggerWrapper)
+	var usersDB *sql.DB
+	if len(pollDB) == 1 { usersDB = pollDB[0] }
+	pollSvc := poll_service.NewPollService(usersDB, loggerWrapper)
 
 	return &whatsmeowService{
 		instanceRepository: instanceRepository,
