@@ -164,7 +164,7 @@ func newDurableDelivery(queue durableQueue, loggerWrapper *logger_wrapper.Logger
 func (d *durableDelivery) enqueue(url string, body []byte, userID string) bool {
 	id, err := d.queue.Store(url, userID, body, d.now())
 	if err != nil {
-		d.logError(userID, "[%s] webhook queue unavailable, retrying in memory: %s", userID, redactError(err, url))
+		d.logError(userID, "[%s] webhook queue unavailable, retrying in memory: %s", userID, "storage_error")
 		return false
 	}
 	// If all slots are busy the persistent queue retains the event for the next sweep.
@@ -214,7 +214,7 @@ func (d *durableDelivery) attemptReserved(id uint) {
 		return
 	}
 	lease := *row.LeasedUntil
-	safeURL := withoutSecret(row.URL)
+	safeURL := "[destination redacted]"
 	_, statusCode, retryable, err := d.post(row.ID, row.URL, row.Body)
 	// The wait counts from the end of the attempt: a slow receiver does not eat it.
 	finished := d.now()
@@ -226,7 +226,10 @@ func (d *durableDelivery) attemptReserved(id uint) {
 		d.logInfo(row.UserID, "[%s] webhook sent successfully - url: %s, status: %d, attempt: %d", row.UserID, safeURL, statusCode, row.Attempts+1)
 		return
 	}
-	reason := redactError(err, row.URL)
+	reason := "transport_error"
+	if statusCode != 0 {
+		reason = fmt.Sprintf("http_%d", statusCode)
+	}
 	if !retryable {
 		if uerr := d.queue.Refused(id, lease, reason, finished); uerr != nil {
 			d.logError(row.UserID, "[%s] webhook %d refused (status %d) but the refusal was not recorded, it will be tried again: %v", row.UserID, id, statusCode, uerr)
@@ -259,16 +262,13 @@ func (d *durableDelivery) post(id uint, url string, body []byte) ([]byte, int, b
 		return nil, 0, true, err
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
-	if err != nil {
-		return nil, 0, true, fmt.Errorf("could not read the response: %v", err)
-	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyBytes))
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return responseBody, resp.StatusCode, true, nil
+		return nil, resp.StatusCode, true, nil
 	}
 	retryable := resp.StatusCode < 400 || resp.StatusCode >= 500 ||
 		resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests
-	return responseBody, resp.StatusCode, retryable, errors.New("received non-2xx response: " + resp.Status)
+	return nil, resp.StatusCode, retryable, fmt.Errorf("received HTTP %d", resp.StatusCode)
 }
 
 // deliverer resumes due events every 2 s and expires old ones every 10 min.
@@ -340,6 +340,16 @@ func newGormQueue(db *gorm.DB) (*gormQueue, error) {
 		return nil, err
 	}
 	if err := db.AutoMigrate(&WebhookPending{}); err != nil {
+		return nil, err
+	}
+	var legacy int64
+	if err := db.Model(&WebhookPending{}).Where("status = ? AND url <> ?", statusPending, "").Count(&legacy).Error; err != nil {
+		return nil, err
+	}
+	if legacy > 0 {
+		return nil, errors.New("legacy plaintext pending webhooks exist; drain with previous version before enabling encrypted queue")
+	}
+	if err := db.Model(&WebhookPending{}).Where("status IN ?", []string{statusRefused, statusExpired}).Updates(map[string]interface{}{"body": []byte{}, "url": "", "last_error": ""}).Error; err != nil {
 		return nil, err
 	}
 	return &gormQueue{db: db, cipher: cipher}, nil
@@ -468,7 +478,7 @@ func webhookRetention() time.Duration {
 func webhookTimeout() time.Duration {
 	raw := strings.TrimSpace(os.Getenv("WEBHOOK_TIMEOUT_SECONDS"))
 	seconds, err := strconv.Atoi(raw)
-	if err != nil || seconds <= 0 {
+	if err != nil || seconds <= 0 || seconds > 600 {
 		return defaultWebhookTimeoutSeconds * time.Second
 	}
 	return time.Duration(seconds) * time.Second
