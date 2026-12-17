@@ -84,8 +84,7 @@ func init() {
 	}
 }
 
-func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, conn *amqp.Connection, exPath string, runtimeCtx *core.RuntimeContext) *gin.Engine {
-	clientPointer := connection.NewRegistry()
+func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, conn *amqp.Connection, exPath string, runtimeCtx *core.RuntimeContext, clientPointer *connection.Registry) *gin.Engine {
 
 	loggerWrapper := logger_wrapper.NewLoggerManager(config)
 
@@ -421,7 +420,8 @@ func main() {
 		logger.LogInfo("RabbitMQ URL not configured, skipping RabbitMQ connection")
 	}
 
-	r := setupRouter(db, authDB, sqliteDB, cfg, conn, exPath, runtimeCtx)
+	clientRegistry := connection.NewRegistry()
+	r := setupRouter(db, authDB, sqliteDB, cfg, conn, exPath, runtimeCtx, clientRegistry)
 
 	// Graceful shutdown with heartbeat
 	heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
@@ -459,5 +459,10 @@ func main() {
 		logger.LogError("[SHUTDOWN] Server forced to shutdown: %v", err)
 	}
 
+	sessionCtx, sessionCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer sessionCancel()
+	if err := clientRegistry.Shutdown(sessionCtx); err != nil {
+		logger.LogError("[SHUTDOWN] Connection cleanup exceeded deadline")
+	}
 	logger.LogInfo("[SHUTDOWN] Server exited")
 }

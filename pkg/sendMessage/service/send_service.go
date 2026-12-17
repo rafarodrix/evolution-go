@@ -2368,7 +2368,10 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 
 	s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Recipient validated: %s (Server: %s)", instance.Id, recipient.String(), recipient.Server)
 
-	client := s.clientPointer.Client(instance.Id)
+	session := s.clientPointer.Current(instance.Id)
+	if session == nil || !session.Enter() { return nil, fmt.Errorf("no active session found") }
+	defer session.Leave()
+	client := session.Client()
 	if client == nil || !client.IsConnected() || client.Store.ID == nil {
 		return nil, fmt.Errorf("no active session found")
 	}
@@ -2387,14 +2390,14 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 			media = "audio"
 		}
 
-		err := client.SendChatPresence(context.Background(), recipient, types.ChatPresence("composing"), types.ChatPresenceMedia(media))
+		err := client.SendChatPresence(session.Context(), recipient, types.ChatPresence("composing"), types.ChatPresenceMedia(media))
 		if err != nil {
 			return nil, err
 		}
 
-		time.Sleep(time.Duration(data.Delay) * time.Millisecond)
+		select { case <-session.Stopping(): return nil, fmt.Errorf("session stopped before dispatch"); case <-time.After(time.Duration(data.Delay)*time.Millisecond): }
 
-		err = client.SendChatPresence(context.Background(), recipient, types.ChatPresence("paused"), types.ChatPresenceMedia(media))
+		err = client.SendChatPresence(session.Context(), recipient, types.ChatPresence("paused"), types.ChatPresenceMedia(media))
 		if err != nil {
 			return nil, err
 		}
@@ -2647,7 +2650,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 	// Only try to get participants for actual groups, not newsletters
 	if isGroup && !isNewsletter {
 		if data.MentionAll {
-			groupInfo, err := client.GetGroupInfo(context.Background(), recipient)
+			groupInfo, err := client.GetGroupInfo(session.Context(), recipient)
 			if err != nil {
 				return nil, err
 			}
@@ -2809,7 +2812,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 			if err!=nil { return nil,fmt.Errorf("poll intent reservation failed: %w",err) }
 		}
 	}
-	response, err := client.SendMessage(context.Background(), recipient, msg, sendExtra)
+	response, err := client.SendMessage(session.Context(), recipient, msg, sendExtra)
 	if err != nil {
 		s.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error sending message: %v", instance.Id, err)
 		if pollOperation!=nil { return &MessageSendStruct{PollOperation:pollOperation},nil }
@@ -2882,15 +2885,15 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		sticker := msg.GetStickerMessage()
 
 		if img != nil {
-			data, err = client.Download(context.Background(), img)
+			data, err = client.Download(session.Context(), img)
 		} else if audio != nil {
-			data, err = client.Download(context.Background(), audio)
+			data, err = client.Download(session.Context(), audio)
 		} else if document != nil {
-			data, err = client.Download(context.Background(), document)
+			data, err = client.Download(session.Context(), document)
 		} else if video != nil {
-			data, err = client.Download(context.Background(), video)
+			data, err = client.Download(session.Context(), video)
 		} else if sticker != nil {
-			data, err = client.Download(context.Background(), sticker)
+			data, err = client.Download(session.Context(), sticker)
 
 			webpReader := bytes.NewReader(data)
 			img, err := webp.Decode(webpReader)

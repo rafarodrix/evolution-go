@@ -1,6 +1,7 @@
 # Merge with the reviewed existing production Compose, never use alone.
 services:
   evolution-go:
+    stop_grace_period: 50s
     environment:
       WEBHOOK_DURABLE_QUEUE: "${WEBHOOK_DURABLE_QUEUE:-false}"
       WEBHOOK_QUEUE_KEY: "${WEBHOOK_QUEUE_KEY:-}"

@@ -72,3 +72,21 @@ func TestOperationsArePerInstance(t *testing.T) {
 	if !ok { t.Fatal("operation not released") }
 	again()
 }
+
+
+func TestShutdownCancelsAllAndRejectsAdmission(t *testing.T) {
+	r:=NewRegistry()
+	a,_:=r.Reserve("a")
+	b,_:=r.Reserve("b")
+	done:=make(chan error,1)
+	go func(){ ctx,cancel:=context.WithTimeout(context.Background(),time.Second);defer cancel();done<-r.Shutdown(ctx) }()
+	for _,s:=range []*Session{a,b} {
+		select { case <-s.Context().Done(): case <-time.After(time.Second): t.Fatal("session not canceled") }
+		if !s.ShutdownRequested(){t.Fatal("shutdown reason missing")}
+	}
+	if _,ok:=r.Reserve("c");ok {t.Fatal("admitted during shutdown")}
+	if _,ok:=r.TryOperation("c");ok {t.Fatal("operation admitted during shutdown")}
+	if stats:=r.Stats();stats.Stopping!=2 {t.Fatalf("unexpected stats: %+v",stats)}
+	r.Finish("a",a);r.Finish("b",b)
+	if err:=<-done;err!=nil {t.Fatal(err)}
+}
