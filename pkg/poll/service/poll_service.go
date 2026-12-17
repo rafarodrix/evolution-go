@@ -10,6 +10,7 @@ import (
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/poll/model"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	waProto "go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 )
@@ -58,10 +59,11 @@ func (s *pollService) autoMigrate() error {
 			voter_name VARCHAR(255),
 			selected_options TEXT[] NOT NULL DEFAULT '{}',
 			voted_at TIMESTAMP NOT NULL DEFAULT NOW(),
-			received_at TIMESTAMP NOT NULL DEFAULT NOW(),
-			CONSTRAINT unique_vote_per_poll UNIQUE (poll_message_id, voter_jid)
+			received_at TIMESTAMP NOT NULL DEFAULT NOW()
 		);
 		
+		ALTER TABLE poll_votes DROP CONSTRAINT IF EXISTS unique_vote_per_poll;
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_poll_votes_scoped_vote ON poll_votes(company_id, instance_id, poll_chat_jid, poll_message_id, voter_jid);
 		CREATE INDEX IF NOT EXISTS idx_poll_votes_company ON poll_votes(company_id);
 		CREATE INDEX IF NOT EXISTS idx_poll_votes_instance ON poll_votes(instance_id);
 		CREATE INDEX IF NOT EXISTS idx_poll_votes_poll_message ON poll_votes(poll_message_id);
@@ -81,15 +83,14 @@ func (s *pollService) autoMigrate() error {
 
 // SavePollVote salva um voto de enquete no banco de dados (NÃO-INVASIVO)
 func (s *pollService) SavePollVote(ctx context.Context, vote *model.PollVote) error {
-	// Log seguro - não expõe dados sensíveis
-	s.loggerWrapper.GetLogger("poll-service").LogInfo("[POLL] Saving vote for poll %s from %s", vote.PollMessageID, vote.VoterJid)
-
-	// Extrair telefone do JID de forma segura
-	if vote.VoterPhone == "" && strings.Contains(vote.VoterJid, "@") {
-		phone := strings.Split(vote.VoterJid, "@")[0]
-		vote.VoterPhone = phone
+	if vote == nil || vote.CompanyID == "" || vote.InstanceID == "" || vote.PollMessageID == "" || vote.PollChatJid == "" || vote.VoterJid == "" || vote.VoteMessageID == "" || vote.VotedAt.IsZero() {
+		return fmt.Errorf("incomplete poll vote identity")
 	}
-
+	// A LID is not a telephone number. Only an explicit phone JID is evidence.
+	vote.VoterPhone = pollVoterPhone(vote.VoterJid)
+	if vote.SelectedOptions == nil {
+		vote.SelectedOptions = []string{}
+	}
 	// Garantir ID único
 	if vote.ID == "" {
 		vote.ID = uuid.New().String()
@@ -106,11 +107,15 @@ func (s *pollService) SavePollVote(ctx context.Context, vote *model.PollVote) er
 			$6, $7, $8, $9,
 			$10, $11, $12
 		)
-		ON CONFLICT (poll_message_id, voter_jid)
+		ON CONFLICT (company_id, instance_id, poll_chat_jid, poll_message_id, voter_jid)
 		DO UPDATE SET
 			selected_options = EXCLUDED.selected_options,
+			vote_message_id = EXCLUDED.vote_message_id,
+			voter_phone = EXCLUDED.voter_phone,
+			voter_name = EXCLUDED.voter_name,
 			voted_at = EXCLUDED.voted_at,
 			received_at = EXCLUDED.received_at
+		WHERE EXCLUDED.voted_at > poll_votes.voted_at
 	`
 
 	_, err := s.db.ExecContext(ctx, query,
@@ -123,7 +128,7 @@ func (s *pollService) SavePollVote(ctx context.Context, vote *model.PollVote) er
 		vote.VoterJid,
 		vote.VoterPhone,
 		vote.VoterName,
-		stringArrayToPostgresArray(vote.SelectedOptions),
+		pq.Array(vote.SelectedOptions),
 		vote.VotedAt,
 		vote.ReceivedAt,
 	)
@@ -163,7 +168,7 @@ func (s *pollService) GetPollResults(ctx context.Context, pollMessageID string, 
 
 	for rows.Next() {
 		var vote model.PollVote
-		var selectedOptionsStr string
+		var selectedOptions pq.StringArray
 
 		err := rows.Scan(
 			&vote.ID,
@@ -175,17 +180,19 @@ func (s *pollService) GetPollResults(ctx context.Context, pollMessageID string, 
 			&vote.VoterJid,
 			&vote.VoterPhone,
 			&vote.VoterName,
-			&selectedOptionsStr,
+			&selectedOptions,
 			&vote.VotedAt,
 			&vote.ReceivedAt,
 		)
 		if err != nil {
-			s.loggerWrapper.GetLogger("poll-service").LogError("[POLL] Failed to scan vote: %v", err)
-			continue
+			return nil, fmt.Errorf("failed to scan poll vote: %w", err)
 		}
 
 		// Converter array do PostgreSQL para []string
-		vote.SelectedOptions = postgresArrayToStringSlice(selectedOptionsStr)
+		vote.SelectedOptions = []string(selectedOptions)
+		if len(vote.SelectedOptions) == 0 {
+			continue // withdrawal tombstone: retained for ordering, not counted
+		}
 
 		// Contar opções
 		for _, option := range vote.SelectedOptions {
@@ -238,25 +245,14 @@ func (s *pollService) GetPollResults(ctx context.Context, pollMessageID string, 
 	return results, nil
 }
 
-// Helper para converter []string em formato PostgreSQL array
-func stringArrayToPostgresArray(arr []string) string {
-	if len(arr) == 0 {
-		return "{}"
-	}
-	return fmt.Sprintf("{%s}", strings.Join(arr, ","))
-}
-
-// Helper para converter array PostgreSQL de volta para []string
-func postgresArrayToStringSlice(s string) []string {
-	// Remove { e }
-	s = strings.TrimPrefix(s, "{")
-	s = strings.TrimSuffix(s, "}")
-
-	if s == "" {
-		return []string{}
-	}
-
-	return strings.Split(s, ",")
+// pollVoterPhone never interprets a LID as a phone number.
+func pollVoterPhone(jid string) string {
+ user, domain, ok := strings.Cut(jid, "@")
+ if !ok || domain != "s.whatsapp.net" || user == "" { return "" }
+ user, _, _ = strings.Cut(user, ":")
+ if user == "" { return "" }
+ for _, ch := range user { if ch < '0' || ch > '9' { return "" } }
+ return user
 }
 
 // BuildPollVoteFromEvent constrói um model.PollVote a partir de eventos do WhatsApp (HELPER SEGURO)
@@ -277,15 +273,7 @@ func BuildPollVoteFromEvent(
 	// Extrair telefone do votante
 	// NOTA: O JID swap já foi feito antes de chegar aqui!
 	// Se havia LID+WhatsApp, o Sender JÁ É o número real (@s.whatsapp.net) e SenderAlt é o LID
-	voterPhone := voteInfo.Sender.User
-	voterJid := voteInfo.Sender.String()
-
-	fmt.Printf("[POLL DEBUG] ==========================================\n")
-	fmt.Printf("[POLL DEBUG] Voter JID: %s\n", voterJid)
-	fmt.Printf("[POLL DEBUG] Sender.Server: %s\n", voteInfo.Sender.Server)
-	fmt.Printf("[POLL DEBUG] Sender.User: %s\n", voteInfo.Sender.User)
-	fmt.Printf("[POLL DEBUG] FINAL voterPhone: %s\n", voterPhone)
-	fmt.Printf("[POLL DEBUG] ==========================================\n")
+	voterPhone := pollVoterPhone(voteInfo.Sender.String())
 
 	return &model.PollVote{
 		ID:              uuid.New().String(),
