@@ -42,7 +42,7 @@ func NewPollService(db *sql.DB, loggerWrapper *logger_wrapper.LoggerManager) Pol
 	// Auto-migration: criar tabela se não existir
 	if err := service.autoMigrate(); err != nil {
 		service.migrationErr = err
-		loggerWrapper.GetLogger("poll-service").LogError("[POLL] Auto-migration failed: %v", err)
+		if loggerWrapper != nil { loggerWrapper.GetLogger("poll-service").LogError("[POLL] Auto-migration failed") }
 	}
 
 	return service
@@ -86,7 +86,7 @@ func (s *pollService) autoMigrate() error {
 		);
 	`
 
-	s.loggerWrapper.GetLogger("poll-service").LogInfo("[POLL] Running auto-migration...")
+	// Migration errors are retained and exposed as storage unavailable.
 
 	_, err := s.db.Exec(createTableSQL)
 	if err != nil {
@@ -231,13 +231,13 @@ func (s *pollService) GetPollResults(ctx context.Context, pollMessageID string, 
 		return nil, fmt.Errorf("error iterating votes: %w", err)
 	}
 
+	if err := rows.Close(); err != nil { return nil, err }
 	// A known catalog entry identifies a poll even before its first vote.
-	if knownChat == "" {
-		var chat string
-		err := s.db.QueryRowContext(ctx, "SELECT CASE WHEN count(*) = 1 THEN min(chat_jid) ELSE '' END FROM poll_catalog WHERE instance_id=$1 AND message_id=$2", instanceID, pollMessageID).Scan(&chat)
-		if err != nil { return nil, err }
-		knownChat = chat
-	}
+	var catalogCount int
+	var catalogChat string
+	if err := s.db.QueryRowContext(ctx, "SELECT count(*), COALESCE(min(chat_jid),'') FROM poll_catalog WHERE instance_id=$1 AND message_id=$2", instanceID, pollMessageID).Scan(&catalogCount,&catalogChat); err != nil { return nil,err }
+	if catalogCount > 1 || (catalogCount == 1 && knownChat != "" && knownChat != catalogChat) { return nil, fmt.Errorf("ambiguous poll catalog scope") }
+	if knownChat == "" { knownChat = catalogChat }
 
 	// Verificar se há votos antes de construir resultado
 	if len(votes) == 0 {

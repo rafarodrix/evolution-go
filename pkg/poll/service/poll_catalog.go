@@ -15,9 +15,16 @@ func (s *pollService) RegisterPoll(ctx context.Context, instanceID, chat, messag
 	if s.migrationErr != nil || s.db == nil || instanceID == "" || chat == "" || messageID == "" || len(options) < 2 || maxAnswer < 1 || maxAnswer > len(options) {
 		return fmt.Errorf("invalid poll catalog registration")
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO poll_catalog(instance_id,chat_jid,message_id,question,options,max_answer)
+	result, err := s.db.ExecContext(ctx, `INSERT INTO poll_catalog(instance_id,chat_jid,message_id,question,options,max_answer)
 	VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(instance_id,chat_jid,message_id) DO NOTHING`, instanceID,chat,messageID,question,pq.Array(options),maxAnswer)
-	return err
+	if err != nil { return err }
+	affected,err := result.RowsAffected()
+	if err != nil || affected == 1 { return err }
+	var same bool
+	err = s.db.QueryRowContext(ctx, `SELECT question=$4 AND options=$5::text[] AND max_answer=$6 FROM poll_catalog WHERE instance_id=$1 AND chat_jid=$2 AND message_id=$3`,instanceID,chat,messageID,question,pq.Array(options),maxAnswer).Scan(&same)
+	if err != nil { return err }
+	if !same { return fmt.Errorf("conflicting poll catalog registration") }
+	return nil
 }
 
 func (s *pollService) ResolvePollOptions(ctx context.Context, instanceID, chat, messageID string, hashes []string) ([]string,error) {

@@ -1224,6 +1224,8 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		// Trata o caso especial onde Sender é @lid e SenderAlt é @s.whatsapp.net
 		// Neste caso, devemos inverter: Sender e Chat devem ser @s.whatsapp.net, SenderAlt deve ser @lid
+		// Preserve protocol identities for cryptographic vote decryption before presentation normalization.
+		originalPollEvent := *evt
 		senderStr := evt.Info.Sender.String()
 		senderAltStr := evt.Info.SenderAlt.String()
 		chatStr := evt.Info.Chat.String()
@@ -1312,9 +1314,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			pollKey := update.GetPollCreationMessageKey()
 			// The authenticated client and the original message key are mandatory.
 			if pollKey != nil && pollKey.GetID() != "" && mycli.WAClient != nil && mycli.pollService != nil &&
-				(pollKey.GetRemoteJID() == "" || pollKey.GetRemoteJID() == evt.Info.Chat.String()) {
+				(pollKey.GetRemoteJID() == "" || pollKey.GetRemoteJID() == originalPollEvent.Info.Chat.String() || pollKey.GetRemoteJID() == evt.Info.Chat.String()) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				decrypted, err := mycli.WAClient.DecryptPollVote(ctx, evt)
+				decrypted, err := mycli.WAClient.DecryptPollVote(ctx, &originalPollEvent)
 				if err == nil && decrypted != nil {
 					pollInfo := &types.MessageInfo{ID: pollKey.GetID(), MessageSource: types.MessageSource{Chat: evt.Info.Chat}}
 					vote := poll_service.BuildPollVoteFromEvent(pollInfo, &evt.Info, decrypted, "", mycli.Instance.Id)
