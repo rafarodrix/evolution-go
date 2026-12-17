@@ -31,6 +31,7 @@ import (
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	gormlogger "gorm.io/gorm/logger"
 
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
@@ -207,7 +208,7 @@ func (d *durableDelivery) attemptReserved(id uint) {
 	now := d.now()
 	row, ok, err := d.queue.Lease(id, now, now.Add(d.lease), now.Add(-d.retention))
 	if err != nil {
-		d.logError("webhook", "[webhook] could not lease event %d: %v", id, err)
+		d.logError("webhook", "[webhook] could not lease event %d: storage_error", id)
 		return
 	}
 	if !ok || row.LeasedUntil == nil {
@@ -220,7 +221,7 @@ func (d *durableDelivery) attemptReserved(id uint) {
 	finished := d.now()
 	if err == nil {
 		if derr := d.queue.Delivered(id, lease, finished); derr != nil {
-			d.logError(row.UserID, "[%s] webhook %d delivered but not removed from the queue (it may be sent again): %v", row.UserID, id, derr)
+			d.logError(row.UserID, "[%s] webhook %d delivered but not removed from the queue (it may be sent again): storage_error", row.UserID, id)
 			return
 		}
 		d.logInfo(row.UserID, "[%s] webhook sent successfully - url: %s, status: %d, attempt: %d", row.UserID, safeURL, statusCode, row.Attempts+1)
@@ -232,7 +233,7 @@ func (d *durableDelivery) attemptReserved(id uint) {
 	}
 	if !retryable {
 		if uerr := d.queue.Refused(id, lease, reason, finished); uerr != nil {
-			d.logError(row.UserID, "[%s] webhook %d refused (status %d) but the refusal was not recorded, it will be tried again: %v", row.UserID, id, statusCode, uerr)
+			d.logError(row.UserID, "[%s] webhook %d refused (status %d) but the refusal was not recorded, it will be tried again: storage_error", row.UserID, id, statusCode)
 			return
 		}
 		d.logError(row.UserID, "[%s] webhook refused (status %d), not retried - url: %s", row.UserID, statusCode, safeURL)
@@ -241,7 +242,7 @@ func (d *durableDelivery) attemptReserved(id uint) {
 	attempts := row.Attempts + 1
 	wait := d.delayFor(attempts)
 	if uerr := d.queue.Retry(id, lease, finished, attempts, finished.Add(wait), reason); uerr != nil {
-		d.logError(row.UserID, "[%s] webhook %d failed and the next attempt was not recorded (it is tried again when the lease ends): %v", row.UserID, id, uerr)
+		d.logError(row.UserID, "[%s] webhook %d failed and the next attempt was not recorded (it is tried again when the lease ends): storage_error", row.UserID, id)
 		return
 	}
 	d.logWarn(row.UserID, "[%s] webhook failed - url: %s, attempt: %d, status: %d, error: %s, next in %s",
@@ -296,7 +297,7 @@ func (d *durableDelivery) deliverDue() {
 	now := d.now()
 	ids, err := d.queue.Due(now, now.Add(-d.retention), deliveryBatch)
 	if err != nil {
-		d.logError("webhook", "[webhook] could not read pending events: %v", err)
+		d.logError("webhook", "[webhook] could not read pending events: storage_error")
 		return
 	}
 	workers := make(chan struct{}, deliveryWorkers)
@@ -316,7 +317,7 @@ func (d *durableDelivery) deliverDue() {
 func (d *durableDelivery) expireOld() {
 	lost, err := d.queue.Expire(d.now(), d.retention)
 	if err != nil {
-		d.logError("webhook", "[webhook] could not expire old events: %v", err)
+		d.logError("webhook", "[webhook] could not expire old events: storage_error")
 		return
 	}
 	if lost > 0 {
@@ -335,6 +336,11 @@ func newGormQueue(db *gorm.DB) (*gormQueue, error) {
 	if db == nil {
 		return nil, errors.New("no database")
 	}
+	if err := ValidateQueueSettings(); err != nil {
+		return nil, err
+	}
+	// Do not log SQL parameters, ciphertext or database error details from queue queries.
+	db = db.Session(&gorm.Session{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
 	cipher, err := loadQueueKeyring(os.Getenv("WEBHOOK_QUEUE_KEY"), os.Getenv("WEBHOOK_QUEUE_PREVIOUS_KEYS"))
 	if err != nil {
 		return nil, err
@@ -496,7 +502,7 @@ func webhookRetryDelays(loggerWrapper *logger_wrapper.LoggerManager) []time.Dura
 	delays, err := parseRetryDelays(raw)
 	if err != nil {
 		if loggerWrapper != nil {
-			loggerWrapper.GetLogger("webhook").LogWarn("[webhook] invalid WEBHOOK_RETRY_DELAYS %q (%v), using default %q", raw, err, defaultWebhookRetryDelays)
+			loggerWrapper.GetLogger("webhook").LogWarn("[webhook] invalid WEBHOOK_RETRY_DELAYS, using defaults")
 		}
 		delays, _ = parseRetryDelays(defaultWebhookRetryDelays)
 	}

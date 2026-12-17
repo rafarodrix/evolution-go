@@ -37,3 +37,14 @@ The Compose examples forward all six queue settings from the deployment environm
 Set the key in the deployment secret/environment store, not Git. Enable the queue only after PostgreSQL qualification and backup. A Dokploy Docker Raw deployment stores its Compose independently: merging this repository does not update that raw Compose. Apply the mapping there once, or migrate to a reviewed Git-backed Compose preserving the existing service, network, database and volumes. The example stacks are not replacements for a running production stack.
 
 Successful HTTP 2xx delivery deletes the pending row immediately (subject to successful database deletion); refused and expired rows retain scrubbed metadata for seven days. The retry delay repeats at its final value until retention expires. A non-retryable HTTP response can terminate delivery earlier.
+
+Explicit invalid queue settings are rejected before initialization (boolean, positive retention and retry delays, timeout 1–600 seconds). An invalid configuration is logged without values and the current fallback remains in-memory delivery. Queue SQL logging is disabled to avoid leaking parameters or driver diagnostics. Monitor the generic storage_error messages. For capacity monitoring, run the following read-only query on the users database; it reports logical encrypted payload bytes, not physical disk use:
+
+```sql
+SELECT count(*) AS pending_events,
+       COALESCE(sum(octet_length(body)), 0) AS pending_ciphertext_bytes,
+       min(created_at) AS oldest_pending
+FROM webhook_pending WHERE status = 'pending';
+```
+
+There is no hard capacity quota yet. Do not delete pending events automatically to reclaim space; investigate receiver failures, retention and disk capacity first.
