@@ -19,3 +19,19 @@ GROUP BY status;
 ```
 
 No URL, payload or credential should be included in diagnostics. Finished rows retain metadata for seven days. The provider may deliver duplicates; receiving applications must deduplicate.
+
+## Compose and Dokploy
+
+The Compose examples forward all six queue settings from the deployment environment, with the queue disabled by default. For a custom Compose deployment, add the following entries to the existing service environment mapping (do not replace its other settings):
+
+```yaml
+      # Fila persistente de webhooks (opcional, PostgreSQL)
+      WEBHOOK_DURABLE_QUEUE: "${WEBHOOK_DURABLE_QUEUE:-false}"
+      WEBHOOK_QUEUE_KEY: "${WEBHOOK_QUEUE_KEY:-}"
+      WEBHOOK_QUEUE_PREVIOUS_KEYS: "${WEBHOOK_QUEUE_PREVIOUS_KEYS:-}"
+      WEBHOOK_RETRY_DELAYS: "${WEBHOOK_RETRY_DELAYS:-5s,15s,1m,5m,15m,1h}"
+      WEBHOOK_TIMEOUT_SECONDS: "${WEBHOOK_TIMEOUT_SECONDS:-10}"
+      WEBHOOK_RETENTION: "${WEBHOOK_RETENTION:-72h}"
+```
+
+Set the key in the deployment secret/environment store, not Git. Enable the queue only after PostgreSQL qualification and backup. A Dokploy Docker Raw deployment stores its Compose independently: merging this repository does not update that raw Compose. Apply the mapping there once, or migrate to a reviewed Git-backed Compose preserving the existing service, network, database and volumes. The example stacks are not replacements for a running production stack.
