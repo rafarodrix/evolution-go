@@ -2180,6 +2180,8 @@ func makePDFThumbnail(fileData []byte, maxWidth int) []byte {
 }
 
 func sectionsToString(data *ListStruct) (string, error) {
+	ids,err:=interactiveListIDs(data)
+	if err!=nil {return "",err}
 	type row struct {
 		Header      string `json:"header"`
 		Title       string `json:"title"`
@@ -2200,14 +2202,14 @@ func sectionsToString(data *ListStruct) (string, error) {
 
 	sections := []listSection{}
 
-	for _, s := range data.Sections {
+	for i, s := range data.Sections {
 		sectionTitle := s.Title
 		if sectionTitle == "" {
 			sectionTitle = " "
 		}
 		rows := []row{}
 
-		for _, r := range s.Rows {
+		for j, r := range s.Rows {
 			rowTitle := r.Title
 			if rowTitle == "" {
 				rowTitle = " "
@@ -2216,10 +2218,7 @@ func sectionsToString(data *ListStruct) (string, error) {
 			if rowDesc == "" {
 				rowDesc = " "
 			}
-			rowId := r.RowId
-			if rowId == "" {
-				rowId = fmt.Sprintf("row_%d", len(rows))
-			}
+			rowId := ids[i][j]
 			rows = append(rows, row{
 				Header:      rowTitle,
 				Title:       rowTitle,

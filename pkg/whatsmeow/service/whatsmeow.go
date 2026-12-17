@@ -1063,55 +1063,19 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			return
 		}
 
-		// Trata o caso especial onde Sender é @lid e SenderAlt é @s.whatsapp.net
-		// Neste caso, devemos inverter: Sender e Chat devem ser @s.whatsapp.net, SenderAlt deve ser @lid
-		// Preserve protocol identities for cryptographic vote decryption before presentation normalization.
+		// Preserve original protocol addresses for receipts and cryptography.
 		originalPollEvent := *evt
-		senderStr := evt.Info.Sender.String()
-		senderAltStr := evt.Info.SenderAlt.String()
-		chatStr := evt.Info.Chat.String()
-
-		if strings.Contains(senderStr, "@lid") && strings.Contains(senderAltStr, "@s.whatsapp.net") {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Detected LID/WhatsApp JID swap case - Sender: %s, SenderAlt: %s", mycli.userID, senderStr, senderAltStr)
-
-			// Limpa os IDs antes de fazer a troca
-			cleanSenderAlt := cleanSenderID(senderAltStr)
-			cleanSender := cleanSenderID(senderStr)
-
-			// Inverte: Sender e Chat recebem o @s.whatsapp.net, SenderAlt recebe o @lid
-			if cleanedWhatsAppJID, err := types.ParseJID(cleanSenderAlt); err == nil {
-				evt.Info.Sender = cleanedWhatsAppJID
-				// Se Chat também é @lid, atualiza para @s.whatsapp.net
-				if strings.Contains(chatStr, "@lid") {
-					evt.Info.Chat = cleanedWhatsAppJID
-				}
-			}
-
-			if cleanedLID, err := types.ParseJID(cleanSender); err == nil {
-				evt.Info.SenderAlt = cleanedLID
-			}
-
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] JID swap completed - New Sender: %s, New SenderAlt: %s, New Chat: %s",
-				mycli.userID, evt.Info.Sender.String(), evt.Info.SenderAlt.String(), evt.Info.Chat.String())
-		} else {
-			// Comportamento normal: apenas limpa os IDs
-			cleanSender := cleanSenderID(senderStr)
-			if cleanedJID, err := types.ParseJID(cleanSender); err == nil {
-				evt.Info.Sender = cleanedJID
-			}
-
-			cleanSenderAlt := cleanSenderID(senderAltStr)
-			if cleanedLID, err := types.ParseJID(cleanSenderAlt); err == nil {
-				evt.Info.SenderAlt = cleanedLID
-			}
-		}
+		normalized := *evt
+		normalizeMessageSource(&normalized.Info.MessageSource)
+		evt = &normalized
+		postMap["data"] = evt
 
 		// Auto-marca mensagens como lidas se configurado
 		if instanceSnapshot.ReadMessages && !evt.Info.IsFromMe && mycli.session.Enter() {
 			go func() {
 				defer mycli.session.Leave()
 				select { case <-mycli.session.Stopping(): return; case <-time.After(time.Second): }
-				err := mycli.WAClient.MarkRead(mycli.session.Context(), []types.MessageID{evt.Info.ID}, evt.Info.Timestamp, evt.Info.Chat, evt.Info.Sender)
+				err := mycli.WAClient.MarkRead(mycli.session.Context(), []types.MessageID{originalPollEvent.Info.ID}, originalPollEvent.Info.Timestamp, originalPollEvent.Info.Chat, originalPollEvent.Info.Sender)
 				if err != nil {
 					mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to auto-mark message as read: %v", mycli.userID, err)
 				} else {
@@ -1577,7 +1541,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 
 		// Se detectou clique em botão, emite evento separado "ButtonClick"
-		if buttonClickData != nil && !evt.Info.IsFromMe {
+		if buttonClickData != nil && !evt.Info.IsFromMe && validClickID(buttonClickData["buttonId"]) {
 			buttonClickMap := map[string]interface{}{
 				"event": "ButtonClick",
 				"data": map[string]interface{}{
