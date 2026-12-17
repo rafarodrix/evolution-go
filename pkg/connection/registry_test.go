@@ -90,3 +90,14 @@ func TestShutdownCancelsAllAndRejectsAdmission(t *testing.T) {
 	r.Finish("a",a);r.Finish("b",b)
 	if err:=<-done;err!=nil {t.Fatal(err)}
 }
+
+func TestDeviceOwnership(t *testing.T) {
+ r:=NewRegistry()
+ a,_:=r.Reserve("a")
+ b,_:=r.Reserve("b")
+ if !r.ClaimDevice("a",a,"device") || r.ClaimDevice("b",b,"device") {t.Fatal("duplicate owner")}
+ a.Stop()
+ if r.ClaimDevice("b",b,"device") {t.Fatal("released before cleanup")}
+ r.Finish("a",a)
+ if !r.ClaimDevice("b",b,"device") || r.ClaimDevice("a",a,"device") {t.Fatal("ownership transfer failed")}
+}

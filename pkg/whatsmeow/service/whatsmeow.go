@@ -104,6 +104,7 @@ type MyClient struct {
 	session *connection.Session
 	presenceOnce sync.Once
 	qrMu sync.Mutex
+	settingsMu sync.RWMutex
 	service            WhatsmeowService
 	WAClient           *whatsmeow.Client
 	eventHandlerID     uint32
@@ -136,12 +137,27 @@ type MyClient struct {
 	passkeyCeremony    *ceremony.Store
 }
 
+func (mycli *MyClient) snapshot() *instance_model.Instance {
+	mycli.settingsMu.RLock()
+	defer mycli.settingsMu.RUnlock()
+	copy := *mycli.Instance
+	return &copy
+}
+
+func (mycli *MyClient) replaceSettings(instance *instance_model.Instance) {
+	mycli.settingsMu.Lock()
+	defer mycli.settingsMu.Unlock()
+	copy := *instance
+	mycli.Instance = &copy
+}
+
 func (mycli *MyClient) persistMessageAsync(message message_model.Message) {
-	if mycli == nil || mycli.messageRepository == nil {
+	if mycli == nil || mycli.messageRepository == nil || !mycli.session.Enter() {
 		return
 	}
 
 	go func() {
+		defer mycli.session.Leave()
 		if err := mycli.messageRepository.InsertMessage(message); err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to persist message %s: %v", mycli.userID, message.MessageID, err)
 		}
@@ -363,7 +379,11 @@ func (w whatsmeowService) runClient(cd *ClientData, session *connection.Session)
 	}
 
 	if cd.Instance.Jid != "" {
-		jid, _ := utils.ParseJID(cd.Instance.Jid)
+		jid, parseErr := utils.ParseJID(cd.Instance.Jid)
+		if parseErr != nil || !w.clientPointer.ClaimDevice(cd.Instance.Id,session,jid.String()) {
+			w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("Device identity invalid or already owned")
+			return
+		}
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Jid found. Getting device store for jid: %s", cd.Instance.Id, jid)
 		deviceStore, err = container.GetDevice(session.Context(), jid)
 		if err != nil {
@@ -472,11 +492,13 @@ func (w whatsmeowService) runClient(cd *ClientData, session *connection.Session)
 
 		proxyAddress, err := utils.BuildProxyAddress(proxyProtocol, proxyHost, proxyPort, proxyUsername, proxyPassword)
 		if err != nil {
-			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Proxy error, continuing without proxy: %v", cd.Instance.Id, err)
+			w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Invalid proxy configuration; connection aborted", cd.Instance.Id)
+			return
 		} else {
 			err = client.SetProxyAddress(proxyAddress)
 			if err != nil {
-				w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Proxy error, continuing without proxy: %v", cd.Instance.Id, err)
+				w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Proxy setup failed; connection aborted", cd.Instance.Id)
+				return
 			} else {
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Proxy enabled (%s)", cd.Instance.Id, utils.NormalizeProxyProtocol(proxyProtocol, proxyPort))
 			}
@@ -484,13 +506,22 @@ func (w whatsmeowService) runClient(cd *ClientData, session *connection.Session)
 	}
 
 	client.BackgroundEventCtx = session.Context()
-	client.EnableAutoReconnect = false
+	client.EnableAutoReconnect = true
+	client.InitialAutoReconnect = true
+	retry := &reconnectBudget{}
+	client.AutoReconnectHook = func(err error) bool {
+		if !retry.allow(session.Context(),err) {
+			session.Stop()
+			return false
+		}
+		return true
+	}
 	client.AutoTrustIdentity = true
 
 	mycli = &MyClient{
 		session: session,
 		service:            &w,
-		Instance:           cd.Instance,
+		Instance:           func() *instance_model.Instance { copy := *cd.Instance; return &copy }(),
 		WAClient:           client,
 		eventHandlerID:     1,
 		userID:             cd.Instance.Id,
@@ -524,78 +555,17 @@ func (w whatsmeowService) runClient(cd *ClientData, session *connection.Session)
 	mycli.eventHandlerID = mycli.WAClient.AddEventHandler(func(event interface{}) {
 		if !session.Enter() { return }
 		defer session.Leave()
+		if _,ok:=event.(*events.Connected);ok { retry.reset() }
 		mycli.myEventHandler(event)
 	})
 
 	// Armazena o MyClient no map para permitir atualizações posteriores
 	if !session.Publish(client,mycli) { return }
 
-	if client.Store.ID != nil {
-		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Already logged in with JID: %s", cd.Instance.Id, client.Store.ID.String())
-		err = client.ConnectContext(session.Context())
-		if err != nil {
-			if strings.Contains(err.Error(), "EOF") {
-				w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Erro de conexão WebSocket (EOF). Tentando reconectar em 5 segundos...", cd.Instance.Id)
-				select { case <-session.Stopping(): return; case <-time.After(5*time.Second): }
-				err = client.ConnectContext(session.Context())
-				if err != nil {
-					w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Falha na segunda tentativa de conexão: %v", cd.Instance.Id, err)
-					return
-				}
-			} else if strings.Contains(err.Error(), "username/password authentication failed") {
-				w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Proxy authentication failed, attempting to connect without proxy", cd.Instance.Id)
-
-				// Desabilita o proxy
-				client.SetProxy(nil)
-
-				// Tenta conectar sem proxy
-				err = client.ConnectContext(session.Context())
-				if err != nil {
-					w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to connect even without proxy: %v", cd.Instance.Id, err)
-					return
-				}
-				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Successfully connected without proxy", cd.Instance.Id)
-			} else {
-				w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to connect: %v", cd.Instance.Id, err)
-				return
-			}
-		}
-	} else {
-		// New-device pairing. We intentionally do NOT use client.GetQRChannel:
-		// in the installed whatsmeow its qrChannel handler auto-confirms a
-		// passkey ceremony (SkipHandoffUX) and Disconnects the socket when the
-		// QR codes run out, both of which break passkey pairing (DOC2 §4.3/§4.4).
-		// Instead we Connect() directly and consume *events.QR in myEventHandler
-		// (see handleQRCodes), which pair.go dispatches to every handler anyway.
-		err = client.ConnectContext(session.Context())
-		if err != nil {
-			if strings.Contains(err.Error(), "EOF") {
-				w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Erro de conexão WebSocket (EOF). Tentando reconectar em 5 segundos...", cd.Instance.Id)
-				select { case <-session.Stopping(): return; case <-time.After(5*time.Second): }
-				err = client.ConnectContext(session.Context())
-				if err != nil {
-					w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Falha na segunda tentativa de conexão: %v", cd.Instance.Id, err)
-					return
-				}
-			} else if strings.Contains(err.Error(), "username/password authentication failed") {
-				w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Proxy authentication failed during QR connection, attempting without proxy", cd.Instance.Id)
-
-				// Desabilita o proxy
-				client.SetProxy(nil)
-
-				// Tenta conectar sem proxy
-				err = client.ConnectContext(session.Context())
-				if err != nil {
-					w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to connect even without proxy: %v", cd.Instance.Id, err)
-					return
-				}
-				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Successfully connected without proxy", cd.Instance.Id)
-			} else {
-				w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to connect: %v", cd.Instance.Id, err)
-				return
-			}
-		}
-
+	// One transport reconnect owner: whatsmeow. Pairing is never retried blindly.
+	if err := client.ConnectContext(session.Context()); err != nil {
+		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Connection startup failed", cd.Instance.Id)
+		return
 	}
 
 	<-session.Stopping()
@@ -738,13 +708,13 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 				},
 				"instanceToken": mycli.token,
 				"instanceId":    instanceID,
-				"instanceName":  mycli.Instance.Name,
+				"instanceName":  mycli.snapshot().Name,
 			}
 			queueName := strings.ToLower(fmt.Sprintf("%s.%s", instanceID, "QRCode"))
 			if values, err := json.Marshal(postMap); err == nil {
-				go mycli.service.CallWebhook(mycli.Instance, queueName, values)
+				mycli.service.CallWebhook(mycli.snapshot(), queueName, values)
 				if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
-					go mycli.service.SendToGlobalQueues("QRCode", values, instanceID)
+					mycli.service.SendToGlobalQueues("QRCode", values, instanceID)
 				}
 			} else {
 				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to marshal JSON for queue", instanceID)
@@ -797,13 +767,13 @@ func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 		"data":          data,
 		"instanceToken": mycli.token,
 		"instanceId":    instanceID,
-		"instanceName":  mycli.Instance.Name,
+		"instanceName":  mycli.snapshot().Name,
 	}
 	queueName := strings.ToLower(fmt.Sprintf("%s.%s", instanceID, "QRTimeout"))
 	if values, err := json.Marshal(postMap); err == nil {
-		go mycli.service.CallWebhook(mycli.Instance, queueName, values)
+		mycli.service.CallWebhook(mycli.snapshot(), queueName, values)
 		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
-			go mycli.service.SendToGlobalQueues("QRTimeout", values, instanceID)
+			mycli.service.SendToGlobalQueues("QRTimeout", values, instanceID)
 		}
 	}
 
@@ -816,6 +786,7 @@ func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 
 func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	userID := mycli.userID
+	instanceSnapshot := mycli.snapshot()
 	postMap := make(map[string]interface{})
 	postMap["data"] = rawEvt
 	doWebhook := false
@@ -886,7 +857,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			// delivers messages to that active session and suppresses push notifications on
 			// the user's phone. When alwaysOnline is false we now send Unavailable instead.
 			var err error
-			if mycli.Instance.AlwaysOnline {
+			if instanceSnapshot.AlwaysOnline {
 				mycli.presenceOnce.Do(func(){
 					if mycli.session.Enter() { go func(){ defer mycli.session.Leave(); schedulePresenceUpdates(mycli) }() }
 				})
@@ -906,19 +877,24 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				}
 			}
 
-			mycli.Instance.Connected = true
-			mycli.Instance.DisconnectReason = ""
-			err = mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, mycli.Instance.Connected, mycli.Instance.DisconnectReason)
+			instanceSnapshot.Connected = true
+			instanceSnapshot.DisconnectReason = ""
+			err = mycli.instanceRepository.UpdateConnected(instanceSnapshot.Id, instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 			if err != nil {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
+				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", instanceSnapshot.Id, err)
 			}
 
-			err = mycli.instanceRepository.UpdateQrcode(mycli.Instance.Id, "")
+			err = mycli.instanceRepository.UpdateQrcode(instanceSnapshot.Id, "")
 			if err != nil {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
+				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", instanceSnapshot.Id, err)
 			}
 		}
 	case *events.PairSuccess:
+		owner,ok:=mycli.service.(*whatsmeowService)
+		if !ok || !owner.clientPointer.ClaimDevice(mycli.userID,mycli.session,evt.ID.String()) {
+			mycli.session.Stop()
+			return
+		}
 		doWebhook = true
 		postMap["event"] = "PairSuccess"
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("QR Pair Success for user '%s' with JID '%s' - '%s'", mycli.userID, evt.ID.String(), mycli.WAClient.Store.ID.String())
@@ -926,6 +902,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		instance, err := mycli.instanceRepository.GetInstanceByID(mycli.userID)
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error getting instance: %s", mycli.userID, err)
+			return
 		}
 
 		instance.Qrcode = ""
@@ -935,7 +912,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Updating JID: %s in Instance: %s", mycli.userID, mycli.WAClient.Store.ID.String(), instance.Jid)
 
-		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Attempting to update instance in DB: %+v", mycli.userID, instance)
+		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Updating paired instance", mycli.userID)
 		err = mycli.instanceRepository.Update(instance)
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.userID, err)
@@ -1067,6 +1044,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		mycli.session.Stop()
 		return
 	case *events.TemporaryBan:
+		defer mycli.session.Stop()
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] User received temporary ban for %s", mycli.userID, evt.Code.String())
 		doWebhook = true
 		postMap["event"] = "TemporaryBan"
@@ -1116,7 +1094,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== MESSAGE RECEIVED ===== ID: %s, From: %s, Type: %s, Size: %s", mycli.userID, evt.Info.ID, evt.Info.Chat.String(), evt.Info.Type, messageSize)
 
 		// se readMessages for true ele marca como lida
-		if mycli.Instance.ReadMessages {
+		if instanceSnapshot.ReadMessages {
 			messageIDs := []string{evt.Info.ID}
 			err := mycli.WAClient.MarkRead(mycli.session.Context(), messageIDs, time.Now(), evt.Info.Sender, evt.Info.Sender)
 			if err != nil {
@@ -1127,22 +1105,22 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 
 		// se ignoreStatus for true e o chat for broadcast ou o id for broadcast retorna
-		if mycli.Instance.IgnoreStatus && (strings.Contains(evt.Info.Chat.String(), "@broadcast") || strings.Contains(evt.Info.ID, "@broadcast")) {
+		if instanceSnapshot.IgnoreStatus && (strings.Contains(evt.Info.Chat.String(), "@broadcast") || strings.Contains(evt.Info.ID, "@broadcast")) {
 			return
 		}
 
 		// se ignoreGroup for true e o chat for grupo retorna
-		if mycli.Instance.IgnoreGroups && strings.Contains(evt.Info.Chat.String(), "@g.us") {
+		if instanceSnapshot.IgnoreGroups && strings.Contains(evt.Info.Chat.String(), "@g.us") {
 			return
 		}
 
 		// Verifica advanced settings para ignorar grupos
-		if (mycli.config.EventIgnoreGroup || mycli.Instance.IgnoreGroups) && strings.Contains(evt.Info.Chat.String(), "@g.us") {
+		if (mycli.config.EventIgnoreGroup || instanceSnapshot.IgnoreGroups) && strings.Contains(evt.Info.Chat.String(), "@g.us") {
 			return
 		}
 
 		// Verifica advanced settings para ignorar status/broadcast
-		if (mycli.config.EventIgnoreStatus || mycli.Instance.IgnoreStatus) && (strings.Contains(evt.Info.Chat.String(), "@broadcast") || strings.Contains(evt.Info.ID, "@broadcast")) {
+		if (mycli.config.EventIgnoreStatus || instanceSnapshot.IgnoreStatus) && (strings.Contains(evt.Info.Chat.String(), "@broadcast") || strings.Contains(evt.Info.ID, "@broadcast")) {
 			return
 		}
 
@@ -1190,7 +1168,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 
 		// Auto-marca mensagens como lidas se configurado
-		if mycli.Instance.ReadMessages && !evt.Info.IsFromMe {
+		if instanceSnapshot.ReadMessages && !evt.Info.IsFromMe {
 			go func() {
 				time.Sleep(1 * time.Second) // Pequeno delay para parecer mais natural
 				err := mycli.WAClient.MarkRead(mycli.session.Context(), []types.MessageID{evt.Info.ID}, evt.Info.Timestamp, evt.Info.Chat, evt.Info.Sender)
@@ -1243,7 +1221,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				decrypted, err := mycli.WAClient.DecryptPollVote(ctx, &originalPollEvent)
 				if err == nil && decrypted != nil {
 					pollInfo := &types.MessageInfo{ID: pollKey.GetID(), MessageSource: types.MessageSource{Chat: evt.Info.Chat}}
-					vote := poll_service.BuildPollVoteFromEvent(pollInfo, &evt.Info, decrypted, "", mycli.Instance.Id)
+					vote := poll_service.BuildPollVoteFromEvent(pollInfo, &evt.Info, decrypted, "", instanceSnapshot.Id)
 					if err := mycli.pollService.SavePollVote(ctx, vote); err != nil {
 						mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Poll vote storage unavailable", mycli.userID)
 					} else {
@@ -1679,15 +1657,15 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				},
 				"instanceToken": mycli.token,
 				"instanceId":    mycli.userID,
-				"instanceName":  mycli.Instance.Name,
+				"instanceName":  instanceSnapshot.Name,
 			}
 
 			buttonClickJSON, err := json.Marshal(buttonClickMap)
 			if err == nil {
 				buttonClickQueue := strings.ToLower(fmt.Sprintf("%s.buttonclick", userID))
-				go mycli.service.CallWebhook(mycli.Instance, buttonClickQueue, buttonClickJSON)
+				mycli.service.CallWebhook(instanceSnapshot, buttonClickQueue, buttonClickJSON)
 				if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
-					go mycli.service.SendToGlobalQueues("ButtonClick", buttonClickJSON, mycli.userID)
+					mycli.service.SendToGlobalQueues("ButtonClick", buttonClickJSON, mycli.userID)
 				}
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== BUTTON CLICK EVENT DISPATCHED ===== Type: %s, ButtonId: %s", mycli.userID, buttonClickData["type"], buttonClickData["buttonId"])
 			}
@@ -1699,7 +1677,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postMap["event"] = "Receipt"
 
 		// se ignoreGroup for true e o chat for grupo retorna
-		if mycli.Instance.IgnoreGroups && strings.Contains(evt.Chat.String(), "@g.us") {
+		if instanceSnapshot.IgnoreGroups && strings.Contains(evt.Chat.String(), "@g.us") {
 			return
 		}
 
@@ -1803,14 +1781,14 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Logged out for reason %s", mycli.userID, evt.Reason.String())
 
 		// Limpar cache de userInfo para esta instância
-		mycli.userInfoCache.Delete(mycli.Instance.Token)
+		mycli.userInfoCache.Delete(instanceSnapshot.Token)
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] UserInfo cache cleared", mycli.userID)
 
-		mycli.Instance.DisconnectReason = evt.Reason.String()
-		mycli.Instance.Connected = false
-		err := mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, mycli.Instance.Connected, mycli.Instance.DisconnectReason)
+		instanceSnapshot.DisconnectReason = evt.Reason.String()
+		instanceSnapshot.Connected = false
+		err := mycli.instanceRepository.UpdateConnected(instanceSnapshot.Id, instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 		if err != nil {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", instanceSnapshot.Id, err)
 		}
 
 		if postMap["data"] != nil {
@@ -1837,9 +1815,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		dataMap["reason"] = evt.Reason.String()
 
 		// Enviar evento LoggedOut para webhook/RabbitMQ ANTES de matar o canal
-		postMap["instanceToken"] = mycli.Instance.Token
+		postMap["instanceToken"] = instanceSnapshot.Token
 		postMap["instanceId"] = mycli.userID
-		postMap["instanceName"] = mycli.Instance.Name
+		postMap["instanceName"] = instanceSnapshot.Name
 
 		values, err := json.Marshal(postMap)
 		if err != nil {
@@ -1853,11 +1831,11 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== DISPATCHING LOGGEDOUT EVENT ===== Queue: %s", mycli.userID, queueName)
 
 			// Enviar para webhook/RabbitMQ
-			go mycli.service.CallWebhook(mycli.Instance, queueName, values)
+			mycli.service.CallWebhook(instanceSnapshot, queueName, values)
 
 			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Sending LoggedOut to global queues - AMQP: %v, NATS: %v", mycli.userID, mycli.config.AmqpGlobalEnabled, mycli.config.NatsGlobalEnabled)
-				go mycli.service.SendToGlobalQueues(postMap["event"].(string), values, mycli.userID)
+				mycli.service.SendToGlobalQueues(postMap["event"].(string), values, mycli.userID)
 			}
 		}
 
@@ -1872,17 +1850,17 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postMap["event"] = "CallOffer"
 
 		// Verifica se deve rejeitar chamadas automaticamente
-		if mycli.Instance.RejectCall {
+		if instanceSnapshot.RejectCall {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Auto-rejecting call from %s", mycli.userID, evt.CallCreator.String())
 
 			// Rejeita a chamada
 			mycli.WAClient.RejectCall(mycli.session.Context(), evt.CallCreator, evt.CallID)
 
 			// Envia mensagem de rejeição se configurada
-			if mycli.Instance.MsgRejectCall != "" {
+			if instanceSnapshot.MsgRejectCall != "" {
 				msg := &waE2E.Message{
 					ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-						Text: &mycli.Instance.MsgRejectCall,
+						Text: &instanceSnapshot.MsgRejectCall,
 					},
 				}
 
@@ -1917,38 +1895,38 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		doWebhook = true
 		postMap["event"] = "OfflineSyncCompleted"
 	case *events.ConnectFailure:
+		defer mycli.session.Stop()
 		doWebhook = true
 		postMap["event"] = "ConnectFailure"
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Connection failed with reason %s", mycli.userID, evt.Reason.String())
 
 		// Limpar cache de userInfo para esta instância
-		mycli.userInfoCache.Delete(mycli.Instance.Token)
+		mycli.userInfoCache.Delete(instanceSnapshot.Token)
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] UserInfo cache cleared", mycli.userID)
 
-		mycli.Instance.DisconnectReason = evt.Reason.String()
-		mycli.Instance.Connected = false
-		err := mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, mycli.Instance.Connected, mycli.Instance.DisconnectReason)
+		instanceSnapshot.DisconnectReason = evt.Reason.String()
+		instanceSnapshot.Connected = false
+		err := mycli.instanceRepository.UpdateConnected(instanceSnapshot.Id, instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 		if err != nil {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", instanceSnapshot.Id, err)
 		}
 	case *events.Disconnected:
 		doWebhook = true
 		postMap["event"] = "Disconnected"
 
 		// Limpar cache de userInfo para esta instância (mas não para reconexão automática)
-		mycli.userInfoCache.Delete(mycli.Instance.Token)
+		mycli.userInfoCache.Delete(instanceSnapshot.Token)
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] UserInfo cache cleared", mycli.userID)
 
-		mycli.Instance.DisconnectReason = "Disconnected emitted because the websocket is closed by the server."
-		mycli.Instance.Connected = false
-		err := mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, mycli.Instance.Connected, mycli.Instance.DisconnectReason)
+		instanceSnapshot.DisconnectReason = "Disconnected emitted because the websocket is closed by the server."
+		instanceSnapshot.Connected = false
+		err := mycli.instanceRepository.UpdateConnected(instanceSnapshot.Id, instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 		if err != nil {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", instanceSnapshot.Id, err)
 		}
 
-		// Retire this generation rather than allowing an old event to restart a newer one.
-		// Reconnection is explicit until a generation-fenced retry policy is qualified.
-		mycli.session.Stop()
+		// The native reconnect loop owns transport recovery for paired devices.
+		if mycli.WAClient.Store.ID == nil { mycli.session.Stop() }
 	case *events.LabelEdit:
 		doWebhook = true
 		postMap["event"] = "LabelEdit"
@@ -2034,7 +2012,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	if doWebhook {
 		postMap["instanceToken"] = mycli.token
 		postMap["instanceId"] = mycli.userID
-		postMap["instanceName"] = mycli.Instance.Name
+		postMap["instanceName"] = instanceSnapshot.Name
 
 		values, err := json.Marshal(postMap)
 		if err != nil {
@@ -2056,11 +2034,11 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		dataSize := len(values)
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== DISPATCHING WEBHOOK ===== Event: %s, Queue: %s, DataSize: %d bytes", mycli.userID, eventType, queueName, dataSize)
 
-		go mycli.service.CallWebhook(mycli.Instance, queueName, values)
+		mycli.service.CallWebhook(instanceSnapshot, queueName, values)
 
 		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Sending to global queues - Event: %s, AMQP: %v, NATS: %v", mycli.userID, eventType, mycli.config.AmqpGlobalEnabled, mycli.config.NatsGlobalEnabled)
-			go mycli.service.SendToGlobalQueues(postMap["event"].(string), values, mycli.userID)
+			mycli.service.SendToGlobalQueues(postMap["event"].(string), values, mycli.userID)
 		}
 	} else {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] ===== WEBHOOK SKIPPED ===== doWebhook=false", mycli.userID)
@@ -2663,31 +2641,8 @@ func (w whatsmeowService) UpdateInstanceSettings(instanceId string) error {
 	}
 
 	// Atualiza as configurações no MyClient em execução
-	myClient.Instance = instance
-	myClient.webhookUrl = instance.Webhook
-	myClient.rabbitmqEnable = instance.RabbitmqEnable
-	myClient.natsEnable = instance.NatsEnable
-	myClient.websocketEnable = instance.WebSocketEnable
+	myClient.replaceSettings(instance)
 
-	// Atualiza as subscriptions se os eventos mudaram
-	eventArray := strings.Split(instance.Events, ",")
-	var subscribedEvents []string
-
-	if len(eventArray) < 1 {
-		subscribedEvents = append(subscribedEvents, event_types.MESSAGE)
-	} else {
-		for _, arg := range eventArray {
-			if !event_types.IsEventType(arg) {
-				w.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] Message type discarded: %s", instanceId, arg)
-				continue
-			}
-			if !utils.Find(subscribedEvents, arg) {
-				subscribedEvents = append(subscribedEvents, arg)
-			}
-		}
-	}
-
-	myClient.subscriptions = subscribedEvents
 
 	// Atualiza o cache do userInfo com as novas configurações
 	v := Values{map[string]string{
@@ -2725,7 +2680,7 @@ func (w whatsmeowService) UpdateInstanceAdvancedSettings(instanceId string) erro
 	}
 
 	// Atualiza a instância no MyClient com as advanced settings atualizadas
-	myClient.Instance = instance
+	myClient.replaceSettings(instance)
 
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Advanced settings updated in runtime successfully", instanceId)
 	return nil

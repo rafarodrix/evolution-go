@@ -12,6 +12,7 @@ type Registry struct {
 	mu sync.RWMutex
 	sessions map[string]*Session
 	operations map[string]bool
+	devices map[string]*Session
 	closing bool
 }
 
@@ -28,7 +29,7 @@ type Session struct {
 }
 
 func NewRegistry() *Registry {
-	return &Registry{sessions: make(map[string]*Session), operations: make(map[string]bool)}
+	return &Registry{sessions: make(map[string]*Session), operations: make(map[string]bool), devices: make(map[string]*Session)}
 }
 
 // TryOperation serializes explicit lifecycle operations per instance.
@@ -115,6 +116,7 @@ func (r *Registry) Finish(id string, s *Session) {
 	defer r.mu.Unlock()
 	if r.sessions[id]==s {
 		delete(r.sessions,id)
+		for key, owner := range r.devices { if owner == s { delete(r.devices,key) } }
 		close(s.done)
 	}
 }
@@ -166,4 +168,15 @@ func (r *Registry) Stats() Stats {
 		s.mu.RUnlock()
 	}
 	return out
+}
+
+ // ClaimDevice prevents two local sessions from opening the same exact companion JID.
+func (r *Registry) ClaimDevice(id string, s *Session, jid string) bool {
+	if jid == "" { return false }
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closing || r.sessions[id] != s || s.Context().Err() != nil { return false }
+	if owner := r.devices[jid]; owner != nil && owner != s { return false }
+	r.devices[jid] = s
+	return true
 }
