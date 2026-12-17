@@ -27,6 +27,7 @@ type PollService interface {
 type pollService struct {
 	db            *sql.DB
 	loggerWrapper *logger_wrapper.LoggerManager
+	migrationErr error
 }
 
 // NewPollService cria uma nova instância do serviço de polls
@@ -38,6 +39,7 @@ func NewPollService(db *sql.DB, loggerWrapper *logger_wrapper.LoggerManager) Pol
 
 	// Auto-migration: criar tabela se não existir
 	if err := service.autoMigrate(); err != nil {
+		service.migrationErr = err
 		loggerWrapper.GetLogger("poll-service").LogError("[POLL] Auto-migration failed: %v", err)
 	}
 
@@ -83,6 +85,7 @@ func (s *pollService) autoMigrate() error {
 
 // SavePollVote salva um voto de enquete no banco de dados (NÃO-INVASIVO)
 func (s *pollService) SavePollVote(ctx context.Context, vote *model.PollVote) error {
+	if s.migrationErr != nil { return fmt.Errorf("poll storage unavailable") }
 	if vote == nil || vote.CompanyID == "" || vote.InstanceID == "" || vote.PollMessageID == "" || vote.PollChatJid == "" || vote.VoterJid == "" || vote.VoteMessageID == "" || vote.VotedAt.IsZero() {
 		return fmt.Errorf("incomplete poll vote identity")
 	}
@@ -144,6 +147,7 @@ func (s *pollService) SavePollVote(ctx context.Context, vote *model.PollVote) er
 
 // GetPollResults retorna os resultados agregados de uma enquete
 func (s *pollService) GetPollResults(ctx context.Context, pollMessageID string, instanceID string) (*model.PollResults, error) {
+	if s.migrationErr != nil || instanceID == "" || pollMessageID == "" { return nil, fmt.Errorf("poll storage unavailable or incomplete scope") }
 	s.loggerWrapper.GetLogger("poll-service").LogInfo("[POLL] Fetching results for poll %s", pollMessageID)
 
 	query := `
@@ -164,6 +168,7 @@ func (s *pollService) GetPollResults(ctx context.Context, pollMessageID string, 
 	defer rows.Close()
 
 	var votes []model.PollVote
+	var knownChat, knownCompany string
 	optionCounts := make(map[string]int)
 
 	for rows.Next() {
@@ -189,6 +194,12 @@ func (s *pollService) GetPollResults(ctx context.Context, pollMessageID string, 
 		}
 
 		// Converter array do PostgreSQL para []string
+		if knownChat == "" {
+			knownChat, knownCompany = vote.PollChatJid, vote.CompanyID
+		} else if knownChat != vote.PollChatJid || knownCompany != vote.CompanyID {
+			return nil, fmt.Errorf("ambiguous poll scope")
+		}
+		vote.VoterPhone = pollVoterPhone(vote.VoterJid)
 		vote.SelectedOptions = []string(selectedOptions)
 		if len(vote.SelectedOptions) == 0 {
 			continue // withdrawal tombstone: retained for ordering, not counted
@@ -212,7 +223,7 @@ func (s *pollService) GetPollResults(ctx context.Context, pollMessageID string, 
 		s.loggerWrapper.GetLogger("poll-service").LogInfo("[POLL] No votes found for poll %s", pollMessageID)
 		return &model.PollResults{
 			PollMessageID: pollMessageID,
-			PollChatJid:   "",
+			PollChatJid:   knownChat,
 			TotalVotes:    0,
 			Votes:         []model.PollVote{},
 			OptionCounts:  make(map[string]int),

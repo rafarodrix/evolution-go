@@ -1529,6 +1529,8 @@ func (s *sendService) sendMediaUrlWithRetry(data *MediaStruct, instance *instanc
 }
 
 func (s *sendService) SendPoll(data *PollStruct, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	if data == nil { return nil, fmt.Errorf("poll data required") }
+	if err := validatePollOptions(data.Question, data.Options, data.MaxAnswer); err != nil { return nil, err }
 	return s.sendPollWithRetry(data, instance, 3)
 }
 

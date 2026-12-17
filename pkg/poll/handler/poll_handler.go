@@ -58,7 +58,7 @@ func (h *PollHandler) GetPollResults(c *gin.Context) {
 	}
 	instanceBytes, _ := json.Marshal(instanceInterface)
 	var instance Instance
-	if err := json.Unmarshal(instanceBytes, &instance); err != nil {
+	if err := json.Unmarshal(instanceBytes, &instance); err != nil || instance.Id == "" {
 		h.loggerWrapper.GetLogger("poll-handler").LogError("[POLL] Failed to parse instance: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "Failed to get instance information",
@@ -89,7 +89,7 @@ func (h *PollHandler) GetPollResults(c *gin.Context) {
 		return
 	}
 
-	if results.TotalVotes == 0 {
+	if results.TotalVotes == 0 && results.PollChatJid == "" {
 		h.loggerWrapper.GetLogger("poll-handler").LogInfo("[POLL] No votes found for poll %s", pollMessageID)
 		c.JSON(http.StatusNotFound, gin.H{
 			"error":   "No votes found for this poll",
