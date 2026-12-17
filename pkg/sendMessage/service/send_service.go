@@ -2403,7 +2403,13 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		}
 	}
 
+	if msg == nil { return nil, fmt.Errorf("message payload required") }
 	isMedia := false
+	// Resolve wrappers once so mentions, replies and forwarding target the actual payload.
+	content := msg
+	if wrapped := msg.GetDocumentWithCaptionMessage().GetMessage(); wrapped != nil {
+		content = wrapped
+	}
 
 	if data.Quoted.MessageID != "" {
 		switch messageType {
@@ -2448,7 +2454,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 					Participant:   proto.String(data.Quoted.Participant),
 					QuotedMessage: &waE2E.Message{Conversation: proto.String("")},
 				}
-			} else if msg.DocumentWithCaptionMessage != nil {
+			} else if msg.GetDocumentWithCaptionMessage().GetMessage().GetDocumentMessage() != nil {
 				msg.DocumentWithCaptionMessage.Message.DocumentMessage.ContextInfo = &waE2E.ContextInfo{
 					StanzaID:      proto.String(data.Quoted.MessageID),
 					Participant:   proto.String(data.Quoted.Participant),
@@ -2551,7 +2557,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		case "DocumentMessage":
 			if msg.DocumentMessage != nil {
 				msg.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
-			} else if msg.DocumentWithCaptionMessage != nil {
+			} else if msg.GetDocumentWithCaptionMessage().GetMessage().GetDocumentMessage() != nil {
 				msg.DocumentWithCaptionMessage.Message.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
 			}
 			isMedia = true
@@ -2687,10 +2693,11 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 				}
 				msg.AudioMessage.ContextInfo.MentionedJID = mentionedJIDs
 			case "DocumentMessage":
-				if msg.DocumentMessage.ContextInfo == nil {
-					msg.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
+				if content.DocumentMessage == nil { return nil, fmt.Errorf("document payload required") }
+				if content.DocumentMessage.ContextInfo == nil {
+					content.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
 				}
-				msg.DocumentMessage.ContextInfo.MentionedJID = mentionedJIDs
+				content.DocumentMessage.ContextInfo.MentionedJID = mentionedJIDs
 			case "PollCreationMessage":
 				if msg.PollCreationMessage.ContextInfo == nil {
 					msg.PollCreationMessage.ContextInfo = &waE2E.ContextInfo{}
@@ -2743,10 +2750,11 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 				}
 				msg.AudioMessage.ContextInfo.MentionedJID = data.MentionedJID
 			case "DocumentMessage":
-				if msg.DocumentMessage.ContextInfo == nil {
-					msg.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
+				if content.DocumentMessage == nil { return nil, fmt.Errorf("document payload required") }
+				if content.DocumentMessage.ContextInfo == nil {
+					content.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
 				}
-				msg.DocumentMessage.ContextInfo.MentionedJID = data.MentionedJID
+				content.DocumentMessage.ContextInfo.MentionedJID = data.MentionedJID
 			case "PollCreationMessage":
 				if msg.PollCreationMessage.ContextInfo == nil {
 					msg.PollCreationMessage.ContextInfo = &waE2E.ContextInfo{}
@@ -2792,6 +2800,8 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 	if s.clientPointer.Client(instance.Id) != client || !client.IsConnected() {
 		return nil, fmt.Errorf("connection changed before dispatch")
 	}
+	// Preserve the existing wire format while applying metadata to wrapped interactive payloads.
+	if err := applyInteractiveForwarding(content, messageType, data.ForwardingScore); err != nil { return nil, err }
 	var pollOperation *poll_service.PollOperation
 	if data.PollIntent != nil {
 		polls := s.whatsmeowService.GetPollService()

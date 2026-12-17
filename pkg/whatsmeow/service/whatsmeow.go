@@ -9,12 +9,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/png"
-	"io"
 	"math/rand"
-	"net/http"
 	"os"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +23,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/proto/waWa6"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -71,11 +68,7 @@ type WhatsmeowService interface {
 	ConfirmPasskey(instanceId string) error
 }
 
-type clientVersion struct {
-	Major int
-	Minor int
-	Patch int
-}
+
 
 type whatsmeowService struct {
 	instanceRepository instance_repository.InstanceRepository
@@ -221,56 +214,15 @@ func (w whatsmeowService) ForceUpdateJid(instanceId string, number string) error
 		return err
 	}
 
-	if instance.Jid == "" && number != "" {
-		sqlDeviceSearch := fmt.Sprintf("SELECT jid FROM whatsmeow_device WHERE jid LIKE '%%%s%%'", number)
-		rows, err := w.authDB.Query(sqlDeviceSearch)
-		if err != nil {
-			w.loggerWrapper.GetLogger(instanceId).LogError("[%s] Error getting device: %v", instanceId, err)
-			return err
-		}
-
-		defer rows.Close()
-
-		var latestJid string
-		var latestSession int
-
-		for rows.Next() {
-			type deviceStruct struct {
-				Jid string `json:"jid"`
-			}
-			var device deviceStruct
-			err := rows.Scan(&device.Jid)
-			if err != nil {
-				w.loggerWrapper.GetLogger(instanceId).LogError("[%s] Error getting device: %v", instanceId, err)
-				return err
-			}
-
-			// Extrair o número da sessão do JID
-			parts := strings.Split(device.Jid, ":")
-			if len(parts) == 2 {
-				sessionPart := strings.Split(parts[1], "@")[0]
-				session, err := strconv.Atoi(sessionPart)
-				if err != nil {
-					w.loggerWrapper.GetLogger(instanceId).LogError("[%s] Error parsing session number: %v", instanceId, err)
-					return err
-				}
-
-				// Atualizar se for a sessão mais recente
-				if session > latestSession {
-					latestSession = session
-					latestJid = device.Jid
-				}
-			}
-		}
-
-		// Atualizar a instância com o JID mais recente
-		if latestJid != "" {
-			instance.Jid = latestJid
-			err = w.instanceRepository.UpdateJid(instanceId, latestJid)
-			if err != nil {
-				w.loggerWrapper.GetLogger(instanceId).LogError("[%s] Error updating instance: %v", instanceId, err)
-			}
-			w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Updated instance with latest JID: %s (session: %d)", instanceId, latestJid, latestSession)
+	// A phone number is not authorization to adopt a stored WhatsApp device.
+	// Unbound instances must pair again rather than searching another session.
+	if instance.Jid == "" {
+		return fmt.Errorf("instance has no bound device; pair the instance first")
+	}
+	if number != "" {
+		jid, valid := utils.ParseJID(instance.Jid)
+		if !valid || jid.Server != types.DefaultUserServer || jid.User != number {
+			return fmt.Errorf("number does not match the bound device")
 		}
 	}
 
@@ -406,47 +358,11 @@ func (w whatsmeowService) runClient(cd *ClientData, session *connection.Session)
 		}
 	}
 
-	var version clientVersion
-
-	platformID, ok := waCompanionReg.DeviceProps_PlatformType_value[strings.ToUpper("chrome")]
-	if ok {
-		store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_PlatformType(platformID).Enum()
-	}
+	// DeviceProps and protocol version are process-global in whatsmeow.
+	// Never mutate them per connection: native reconnect may read them concurrently.
 	if cd.Instance.OsName == "" {
 		cd.Instance.OsName = utils.WhatsAppGetUserOS()
 	}
-
-	store.DeviceProps.Os = &cd.Instance.OsName
-	store.DeviceProps.RequireFullSync = proto.Bool(true)
-
-	if w.config.WhatsappVersionMajor != 0 && w.config.WhatsappVersionMinor != 0 && w.config.WhatsappVersionPatch != 0 {
-		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Setting whatsapp version to %d.%d.%d", cd.Instance.Id, w.config.WhatsappVersionMajor, w.config.WhatsappVersionMinor, w.config.WhatsappVersionPatch)
-		version.Major = w.config.WhatsappVersionMajor
-		if err == nil {
-			store.DeviceProps.Version.Primary = proto.Uint32(uint32(version.Major))
-		}
-		version.Minor = w.config.WhatsappVersionMinor
-		if err == nil {
-			store.DeviceProps.Version.Secondary = proto.Uint32(uint32(version.Minor))
-		}
-		version.Patch = w.config.WhatsappVersionPatch
-		if err == nil {
-			store.DeviceProps.Version.Tertiary = proto.Uint32(uint32(version.Patch))
-		}
-	} else {
-		// Try to fetch version from WhatsApp Web
-		webVersion, err := fetchWhatsAppWebVersion()
-		if err != nil {
-			w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to fetch WhatsApp Web version: %v", cd.Instance.Id, err)
-		} else {
-			w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Setting whatsapp version from web to %d.%d.%d", cd.Instance.Id, webVersion.Major, webVersion.Minor, webVersion.Patch)
-			version = *webVersion
-			store.DeviceProps.Version.Primary = proto.Uint32(uint32(version.Major))
-			store.DeviceProps.Version.Secondary = proto.Uint32(uint32(version.Minor))
-			store.DeviceProps.Version.Tertiary = proto.Uint32(uint32(version.Patch))
-		}
-	}
-
 	// 🔒 FIX: Sempre criar logger, mesmo que WaDebug esteja vazio
 	// Usar "INFO" como nível mínimo para garantir que logs importantes apareçam
 	minLevel := w.config.WaDebug
@@ -455,6 +371,17 @@ func (w whatsmeowService) runClient(cd *ClientData, session *connection.Session)
 	}
 	clientLog := waLog.Stdout("Client", minLevel, true)
 	client = whatsmeow.NewClient(deviceStore, clientLog)
+	client.GetClientPayload = func() *waWa6.ClientPayload {
+		payload := deviceStore.GetClientPayload()
+		if pairing := payload.GetDevicePairingData(); pairing != nil {
+			props := proto.Clone(store.DeviceProps).(*waCompanionReg.DeviceProps)
+			props.Os = proto.String(cd.Instance.OsName)
+			props.PlatformType = waCompanionReg.DeviceProps_PlatformType(waCompanionReg.DeviceProps_PlatformType_value["CHROME"]).Enum()
+			props.RequireFullSync = proto.Bool(true)
+			if encoded, err := proto.Marshal(props); err == nil { pairing.DeviceProps = encoded }
+		}
+		return payload
+	}
 
 	if cd.IsProxy {
 		var proxyConfig ProxyConfig
@@ -2549,75 +2476,6 @@ func (w *whatsmeowService) SendToGlobalQueues(eventType string, payload []byte, 
 			}
 		}
 	}
-}
-
-var (
-	cachedWebVersion   *clientVersion
-	cachedWebVersionAt time.Time
-	cachedWebVersionMu sync.Mutex
-	webVersionCacheTTL = 1 * time.Hour
-)
-
-func fetchWhatsAppWebVersion() (*clientVersion, error) {
-	cachedWebVersionMu.Lock()
-	defer cachedWebVersionMu.Unlock()
-
-	if cachedWebVersion != nil && time.Since(cachedWebVersionAt) < webVersionCacheTTL {
-		return cachedWebVersion, nil
-	}
-
-	resp, err := http.Get("https://web.whatsapp.com/sw.js")
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch WhatsApp Web version: %v", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
-	}
-
-	content := string(body)
-
-	// Múltiplas estratégias para encontrar client_revision
-	patterns := []string{
-		`"client_revision":\s*(\d+)`,              // Formato direto
-		`\\"client_revision\\":\s*(\d+)`,          // Formato escaped
-		`client_revision\\?\\"?:[\s]*(\d+)`,       // Formato mais flexível
-		`["']client_revision["'][\s]*:[\s]*(\d+)`, // Com aspas variadas
-	}
-
-	for _, pattern := range patterns {
-		re := regexp.MustCompile(pattern)
-		matches := re.FindStringSubmatch(content)
-
-		if len(matches) >= 2 {
-			clientRevision, err := strconv.Atoi(matches[1])
-			if err != nil {
-				continue // Tenta próximo padrão
-			}
-
-			// Log qual padrão funcionou
-			if clientRevision > 0 {
-				cachedWebVersion = &clientVersion{
-					Major: 2,
-					Minor: 3000,
-					Patch: clientRevision,
-				}
-				cachedWebVersionAt = time.Now()
-				return cachedWebVersion, nil
-			}
-		}
-	}
-
-	// Se chegou aqui, nenhum padrão funcionou - log do conteúdo para debug
-	// Mostra apenas uma parte para não logar muito
-	previewLength := 500
-	if len(content) > previewLength {
-		content = content[:previewLength] + "..."
-	}
-
-	return nil, fmt.Errorf("could not find client revision in the fetched content. Content preview: %s", content)
 }
 
 func (w whatsmeowService) UpdateInstanceSettings(instanceId string) error {

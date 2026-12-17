@@ -1,6 +1,7 @@
 package main
 
 import (
+	"go.mau.fi/whatsmeow/store"
 	"crypto/subtle"
 	"github.com/evolution-foundation/evolution-go/pkg/connection"
 	"context"
@@ -365,6 +366,10 @@ func main() {
 	}
 
 	cfg := config.Load()
+	// Apply explicit protocol override once before any client is created.
+	if cfg.WhatsappVersionMajor > 0 && cfg.WhatsappVersionMinor > 0 && cfg.WhatsappVersionPatch > 0 {
+		store.SetWAVersion(store.WAVersionContainer{uint32(cfg.WhatsappVersionMajor), uint32(cfg.WhatsappVersionMinor), uint32(cfg.WhatsappVersionPatch)})
+	}
 
 	logger.LogInfo("Starting Evolution GO version %s (revision %s)", version, revision)
 
