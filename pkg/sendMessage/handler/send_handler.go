@@ -310,7 +310,7 @@ func (s *sendHandler) SendPoll(ctx *gin.Context) {
 		return
 	}
 
-	if data.Number == "" {
+	if data == nil || data.Number == "" {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "phone number is required"})
 		return
 	}
@@ -331,6 +331,10 @@ func (s *sendHandler) SendPoll(ctx *gin.Context) {
 		return
 	}
 
+	if message != nil && message.PollOperation != nil && message.PollOperation.State != "accepted" {
+		ctx.JSON(http.StatusAccepted,gin.H{"message":"poll outcome requires reconciliation","data":message})
+		return
+	}
 	ctx.JSON(http.StatusOK, gin.H{"message": "success", "data": message})
 }
 

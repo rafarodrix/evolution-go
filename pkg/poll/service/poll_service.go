@@ -17,6 +17,8 @@ import (
 
 // PollService define a interface para gerenciamento de votos de enquetes
 type PollService interface {
+	FindPollOperation(ctx context.Context, instanceID, key, fingerprint string) (*PollOperation, error)
+	ReservePollOperation(ctx context.Context, instanceID, chat, messageID, question string, options []string, maxAnswer int, key, fingerprint string) (*PollOperation, bool, error)
 	PreparePoll(ctx context.Context, instanceID, chat, messageID, question string, options []string, maxAnswer int) error
 	MarkPollAccepted(ctx context.Context, instanceID, chat, messageID string) error
 	RegisterPoll(ctx context.Context, instanceID, chat, messageID, question string, options []string, maxAnswer int) error
@@ -89,6 +91,9 @@ func (s *pollService) autoMigrate() error {
 		ALTER TABLE poll_catalog ADD COLUMN IF NOT EXISTS dispatch_state TEXT NOT NULL DEFAULT 'accepted';
 		ALTER TABLE poll_catalog ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ;
 		CREATE INDEX IF NOT EXISTS idx_poll_catalog_dispatch ON poll_catalog(dispatch_state,created_at);
+		ALTER TABLE poll_catalog ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128);
+		ALTER TABLE poll_catalog ADD COLUMN IF NOT EXISTS request_fingerprint VARCHAR(64);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_poll_catalog_idempotency ON poll_catalog(instance_id,idempotency_key) WHERE idempotency_key IS NOT NULL;
 	`
 
 	// Migration errors are retained and exposed as storage unavailable.

@@ -23,6 +23,7 @@ import (
 	"github.com/chai2010/webp"
 	config "github.com/evolution-foundation/evolution-go/pkg/config"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	poll_service "github.com/evolution-foundation/evolution-go/pkg/poll/service"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
 	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
@@ -121,6 +122,7 @@ type MediaStruct struct {
 }
 
 type PollStruct struct {
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
 	Id           string       `json:"id"`
 	Number       string       `json:"number"`
 	Question     string       `json:"question"`
@@ -375,6 +377,8 @@ type StatusMediaStruct struct {
 }
 
 type MessageSendStruct struct {
+	PollOperation *poll_service.PollOperation `json:"pollOperation,omitempty"`
+	Replayed bool `json:"replayed,omitempty"`
 	Info               types.MessageInfo
 	Message            *waE2E.Message
 	MessageContextInfo *waE2E.ContextInfo
@@ -1532,6 +1536,17 @@ func (s *sendService) sendMediaUrlWithRetry(data *MediaStruct, instance *instanc
 func (s *sendService) SendPoll(data *PollStruct, instance *instance_model.Instance) (*MessageSendStruct, error) {
 	if data == nil { return nil, fmt.Errorf("poll data required") }
 	if err := validatePollOptions(data.Question, data.Options, data.MaxAnswer); err != nil { return nil, err }
+	if data.IdempotencyKey != "" {
+		fingerprint,err:=pollRequestFingerprint(data)
+		if err!=nil { return nil,err }
+		polls:=s.whatsmeowService.GetPollService()
+		if polls==nil { return nil,fmt.Errorf("poll storage unavailable") }
+		ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+		existing,err:=polls.FindPollOperation(ctx,instance.Id,data.IdempotencyKey,fingerprint)
+		cancel()
+		if err!=nil { return nil,err }
+		if existing!=nil { return &MessageSendStruct{PollOperation:existing,Replayed:true},nil }
+	}
 	return s.sendPollWithRetry(data, instance, 3)
 }
 
@@ -2764,17 +2779,30 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		sendExtra.AdditionalNodes = data.AdditionalNodes
 	}
 
+	var pollOperation *poll_service.PollOperation
 	if data.PollIntent != nil {
 		polls := s.whatsmeowService.GetPollService()
 		if polls == nil { return nil,fmt.Errorf("poll storage unavailable") }
 		ctx,cancel := context.WithTimeout(context.Background(),5*time.Second)
-		err := polls.PreparePoll(ctx,instance.Id,recipient.String(),message,data.PollIntent.Question,data.PollIntent.Options,data.PollIntent.MaxAnswer)
-		cancel()
-		if err != nil { return nil,fmt.Errorf("poll intent reservation failed: %w",err) }
+		intent:=data.PollIntent
+		if intent.IdempotencyKey!="" {
+			fingerprint,err:=pollRequestFingerprint(intent)
+			if err!=nil { cancel();return nil,err }
+			op,created,err:=polls.ReservePollOperation(ctx,instance.Id,recipient.String(),message,intent.Question,intent.Options,intent.MaxAnswer,intent.IdempotencyKey,fingerprint)
+			cancel()
+			if err!=nil { return nil,err }
+			if !created { return &MessageSendStruct{PollOperation:op,Replayed:true},nil }
+			pollOperation=op
+		} else {
+			err:=polls.PreparePoll(ctx,instance.Id,recipient.String(),message,intent.Question,intent.Options,intent.MaxAnswer)
+			cancel()
+			if err!=nil { return nil,fmt.Errorf("poll intent reservation failed: %w",err) }
+		}
 	}
 	response, err := s.clientPointer[instance.Id].SendMessage(context.Background(), recipient, msg, sendExtra)
 	if err != nil {
 		s.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error sending message: %v", instance.Id, err)
+		if pollOperation!=nil { return &MessageSendStruct{PollOperation:pollOperation},nil }
 		return nil, err
 	}
 
@@ -2782,7 +2810,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
 		err:=s.whatsmeowService.GetPollService().MarkPollAccepted(ctx,instance.Id,recipient.String(),message)
 		cancel()
-		if err!=nil { s.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Poll acceptance recording failed; intent retained",instance.Id) }
+		if err!=nil { s.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Poll acceptance recording failed; intent retained",instance.Id) } else if pollOperation!=nil { pollOperation.State="accepted" }
 	}
 	s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent successfully! ServerID: %d", instance.Id, response.ServerID)
 
@@ -2800,6 +2828,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 	}
 
 	messageSent := &MessageSendStruct{
+		PollOperation: pollOperation,
 		Info:    messageInfo,
 		Message: msg,
 		MessageContextInfo: &waE2E.ContextInfo{
