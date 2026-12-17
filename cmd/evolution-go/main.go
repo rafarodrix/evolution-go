@@ -133,8 +133,7 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 
 	webhookProducer := webhook_producer.NewWebhookProducer(config.WebhookUrl, loggerWrapper)
 	// WEBHOOK_DURABLE_QUEUE=true: every event is stored before delivery and
-	// resumed after a restart; if the table cannot be created it falls back to
-	// the in-memory retry.
+	// resumed after a restart; explicit durable configuration must initialize successfully.
 	if err := webhook_producer.ValidateQueueSettings(); err != nil {
 		log.Fatalf("Invalid webhook configuration: %v", err)
 	} else if webhook_producer.DurableQueueEnabled() {

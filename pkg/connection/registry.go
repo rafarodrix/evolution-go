@@ -38,7 +38,8 @@ func (r *Registry) TryOperation(id string) (func(), bool) {
 	defer r.mu.Unlock()
 	if r.closing || r.operations[id] { return nil, false }
 	r.operations[id] = true
-	return func() { r.mu.Lock(); delete(r.operations,id); r.mu.Unlock() }, true
+	var once sync.Once
+	return func() { once.Do(func() { r.mu.Lock(); delete(r.operations,id); r.mu.Unlock() }) }, true
 }
 
 // Reserve establishes ownership before launching a connection goroutine.

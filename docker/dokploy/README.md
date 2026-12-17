@@ -12,4 +12,8 @@ Before a rollout, back up the existing databases and session storage, preserve t
 
 Rollback: restore the previous reviewed Compose and image reference without deleting volumes or databases. Never switch to an older build that cannot read pending encrypted records without first draining or planning their recovery. Database schema rollback requires separate compatibility assessment. Do not use down -v.
 
-Queue diagnostics: see docs/durable-queue-operations.md. Successful deliveries delete their pending row; refused/expired rows retain limited metadata temporarily. If startup or storage fails, the current implementation still falls back to in-memory delivery. Monitor the explicit startup and storage errors.
+Queue diagnostics: see docs/durable-queue-operations.md. Successful deliveries delete their pending row; refused/expired rows retain limited metadata temporarily. Invalid explicit configuration or failure to initialize an enabled durable queue aborts startup. Runtime storage failure uses bounded, non-durable memory fallback. Monitor explicit storage and capacity errors.
+
+## NATS and /natsws
+
+The checked-in Manager bundle contains no literal /natsws and the Go HTTP router does not provide that endpoint. Do not add a dummy route or expose a broker without authentication. Inspect the browser Network initiator and reverse-proxy access logs (redact secrets), identify the client and verify whether NATS is intentionally enabled. With no NATS URL the producer no longer attempts a default localhost connection. Requested publication while disconnected returns an error. Core NATS publish is not a delivery acknowledgement. No claim is made that the external 404 source is fixed.
