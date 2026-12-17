@@ -27,6 +27,29 @@ func (s *pollService) RegisterPoll(ctx context.Context, instanceID, chat, messag
 	return nil
 }
 
+// PreparePoll reserves the exact message identity before contacting WhatsApp.
+// A repeated identity is rejected even if the previous outcome is unknown.
+func (s *pollService) PreparePoll(ctx context.Context, instanceID, chat, messageID, question string, options []string, maxAnswer int) error {
+	if s.migrationErr != nil || s.db == nil || instanceID == "" || chat == "" || messageID == "" || len(options)<2 || maxAnswer<1 || maxAnswer>len(options) { return fmt.Errorf("invalid poll intent") }
+	result,err:=s.db.ExecContext(ctx,`INSERT INTO poll_catalog(instance_id,chat_jid,message_id,question,options,max_answer,dispatch_state)
+	VALUES($1,$2,$3,$4,$5,$6,'dispatching') ON CONFLICT(instance_id,chat_jid,message_id) DO NOTHING`,instanceID,chat,messageID,question,pq.Array(options),maxAnswer)
+	if err!=nil { return err }
+	n,err:=result.RowsAffected()
+	if err!=nil { return err }
+	if n!=1 { return fmt.Errorf("poll message identity already reserved; reconcile previous outcome") }
+	return nil
+}
+
+func (s *pollService) MarkPollAccepted(ctx context.Context, instanceID, chat, messageID string) error {
+	if s.migrationErr!=nil || s.db==nil { return fmt.Errorf("poll storage unavailable") }
+	result,err:=s.db.ExecContext(ctx,`UPDATE poll_catalog SET dispatch_state='accepted',accepted_at=COALESCE(accepted_at,NOW()) WHERE instance_id=$1 AND chat_jid=$2 AND message_id=$3 AND dispatch_state IN ('dispatching','accepted')`,instanceID,chat,messageID)
+	if err!=nil { return err }
+	n,err:=result.RowsAffected()
+	if err!=nil { return err }
+	if n!=1 { return fmt.Errorf("poll intent not found") }
+	return nil
+}
+
 func (s *pollService) ResolvePollOptions(ctx context.Context, instanceID, chat, messageID string, hashes []string) ([]string,error) {
 	if s.migrationErr != nil || s.db == nil { return nil, fmt.Errorf("poll catalog unavailable") }
 	var options pq.StringArray

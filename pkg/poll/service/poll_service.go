@@ -17,6 +17,8 @@ import (
 
 // PollService define a interface para gerenciamento de votos de enquetes
 type PollService interface {
+	PreparePoll(ctx context.Context, instanceID, chat, messageID, question string, options []string, maxAnswer int) error
+	MarkPollAccepted(ctx context.Context, instanceID, chat, messageID string) error
 	RegisterPoll(ctx context.Context, instanceID, chat, messageID, question string, options []string, maxAnswer int) error
 	ResolvePollOptions(ctx context.Context, instanceID, chat, messageID string, hashes []string) ([]string, error)
 	// SavePollVote salva um voto de enquete no banco de dados
@@ -84,6 +86,9 @@ func (s *pollService) autoMigrate() error {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			PRIMARY KEY(instance_id, chat_jid, message_id)
 		);
+		ALTER TABLE poll_catalog ADD COLUMN IF NOT EXISTS dispatch_state TEXT NOT NULL DEFAULT 'accepted';
+		ALTER TABLE poll_catalog ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ;
+		CREATE INDEX IF NOT EXISTS idx_poll_catalog_dispatch ON poll_catalog(dispatch_state,created_at);
 	`
 
 	// Migration errors are retained and exposed as storage unavailable.

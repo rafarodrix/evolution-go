@@ -70,6 +70,7 @@ type SendDataStruct struct {
 	MediaHandle     string
 	AdditionalNodes *[]waBinary.Node
 	ForwardingScore *uint32
+	PollIntent *PollStruct
 }
 
 type QuotedStruct struct {
@@ -1550,6 +1551,7 @@ func (s *sendService) sendPollWithRetry(data *PollStruct, instance *instance_mod
 
 		message, err := s.SendMessage(instance, msg, "PollCreationMessage", &SendDataStruct{
 			Id:           data.Id,
+			PollIntent:   data,
 			Number:       data.Number,
 			Quoted:       data.Quoted,
 			Delay:        data.Delay,
@@ -1562,13 +1564,6 @@ func (s *sendService) sendPollWithRetry(data *PollStruct, instance *instance_mod
 			return nil, err // no blind resend after an ambiguous provider call
 		}
 
-		// Provider acceptance must not be turned into a retryable send failure by local catalog storage.
-		if polls := s.whatsmeowService.GetPollService(); polls != nil && message != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err := polls.RegisterPoll(ctx, instance.Id, message.Info.Chat.String(), message.Info.ID, data.Question, data.Options, data.MaxAnswer)
-			cancel()
-			if err != nil { s.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Poll accepted; catalog registration failed", instance.Id) }
-		}
 		s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] SendPoll successful on attempt %d", instance.Id, attempt)
 		return message, nil
 	}
@@ -2769,12 +2764,26 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		sendExtra.AdditionalNodes = data.AdditionalNodes
 	}
 
+	if data.PollIntent != nil {
+		polls := s.whatsmeowService.GetPollService()
+		if polls == nil { return nil,fmt.Errorf("poll storage unavailable") }
+		ctx,cancel := context.WithTimeout(context.Background(),5*time.Second)
+		err := polls.PreparePoll(ctx,instance.Id,recipient.String(),message,data.PollIntent.Question,data.PollIntent.Options,data.PollIntent.MaxAnswer)
+		cancel()
+		if err != nil { return nil,fmt.Errorf("poll intent reservation failed: %w",err) }
+	}
 	response, err := s.clientPointer[instance.Id].SendMessage(context.Background(), recipient, msg, sendExtra)
 	if err != nil {
 		s.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error sending message: %v", instance.Id, err)
 		return nil, err
 	}
 
+	if data.PollIntent != nil {
+		ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+		err:=s.whatsmeowService.GetPollService().MarkPollAccepted(ctx,instance.Id,recipient.String(),message)
+		cancel()
+		if err!=nil { s.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Poll acceptance recording failed; intent retained",instance.Id) }
+	}
 	s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent successfully! ServerID: %d", instance.Id, response.ServerID)
 
 	messageInfo := types.MessageInfo{
