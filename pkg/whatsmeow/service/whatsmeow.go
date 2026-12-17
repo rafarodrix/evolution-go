@@ -137,6 +137,15 @@ func (mycli *MyClient) snapshot() *instance_model.Instance {
 	return &copy
 }
 
+func (mycli *MyClient) setRuntimeStatus(connected bool, reason string) {
+	mycli.settingsMu.Lock()
+	defer mycli.settingsMu.Unlock()
+	copy := *mycli.Instance
+	copy.Connected = connected
+	copy.DisconnectReason = reason
+	mycli.Instance = &copy
+}
+
 func (mycli *MyClient) replaceSettings(instance *instance_model.Instance) {
 	mycli.settingsMu.Lock()
 	defer mycli.settingsMu.Unlock()
@@ -313,7 +322,9 @@ func (w whatsmeowService) runClient(cd *ClientData, session *connection.Session)
 		session.WaitWorkers()
 		w.userInfoCache.Delete(cd.Instance.Token)
 		if !session.ShutdownRequested() {
-		if err:=w.instanceRepository.UpdateConnected(cd.Instance.Id,false,cd.Instance.DisconnectReason);err!=nil {
+		reason := cd.Instance.DisconnectReason
+		if mycli != nil { reason = mycli.snapshot().DisconnectReason }
+		if err:=w.instanceRepository.UpdateConnected(cd.Instance.Id,false,reason);err!=nil {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("Connection cleanup could not update status")
 		}
 		}
@@ -806,6 +817,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 			instanceSnapshot.Connected = true
 			instanceSnapshot.DisconnectReason = ""
+			mycli.setRuntimeStatus(instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 			err = mycli.instanceRepository.UpdateConnected(instanceSnapshot.Id, instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 			if err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", instanceSnapshot.Id, err)
@@ -1095,9 +1107,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 
 		// Auto-marca mensagens como lidas se configurado
-		if instanceSnapshot.ReadMessages && !evt.Info.IsFromMe {
+		if instanceSnapshot.ReadMessages && !evt.Info.IsFromMe && mycli.session.Enter() {
 			go func() {
-				time.Sleep(1 * time.Second) // Pequeno delay para parecer mais natural
+				defer mycli.session.Leave()
+				select { case <-mycli.session.Stopping(): return; case <-time.After(time.Second): }
 				err := mycli.WAClient.MarkRead(mycli.session.Context(), []types.MessageID{evt.Info.ID}, evt.Info.Timestamp, evt.Info.Chat, evt.Info.Sender)
 				if err != nil {
 					mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to auto-mark message as read: %v", mycli.userID, err)
@@ -1713,6 +1726,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		instanceSnapshot.DisconnectReason = evt.Reason.String()
 		instanceSnapshot.Connected = false
+		mycli.setRuntimeStatus(instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 		err := mycli.instanceRepository.UpdateConnected(instanceSnapshot.Id, instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", instanceSnapshot.Id, err)
@@ -1833,6 +1847,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		instanceSnapshot.DisconnectReason = evt.Reason.String()
 		instanceSnapshot.Connected = false
+		mycli.setRuntimeStatus(instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 		err := mycli.instanceRepository.UpdateConnected(instanceSnapshot.Id, instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", instanceSnapshot.Id, err)
@@ -1847,6 +1862,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		instanceSnapshot.DisconnectReason = "Disconnected emitted because the websocket is closed by the server."
 		instanceSnapshot.Connected = false
+		mycli.setRuntimeStatus(instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 		err := mycli.instanceRepository.UpdateConnected(instanceSnapshot.Id, instanceSnapshot.Connected, instanceSnapshot.DisconnectReason)
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", instanceSnapshot.Id, err)

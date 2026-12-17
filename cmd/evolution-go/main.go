@@ -136,10 +136,10 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 	// resumed after a restart; if the table cannot be created it falls back to
 	// the in-memory retry.
 	if err := webhook_producer.ValidateQueueSettings(); err != nil {
-		logger.LogError("Invalid webhook configuration: %v; using in-memory delivery", err)
+		log.Fatalf("Invalid webhook configuration: %v", err)
 	} else if webhook_producer.DurableQueueEnabled() {
 		if err := webhook_producer.EnableDurableQueue(webhookProducer, db); err != nil {
-			logger.LogError("Durable webhook queue initialization failed; retrying in memory only (check database and key configuration)")
+			log.Fatal("Durable webhook queue initialization failed (check database and key configuration)")
 		} else {
 			logger.LogInfo("Durable webhook queue enabled")
 		}

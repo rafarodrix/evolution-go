@@ -50,3 +50,5 @@ FROM webhook_pending WHERE status = 'pending';
 There is no hard capacity quota yet. Do not delete pending events automatically to reclaim space; investigate receiver failures, retention and disk capacity first.
 
 Legacy and storage-failure fallback now admits at most 128 simultaneous destination deliveries and 128 MiB of retained payload copies per process. An excess event returns a producer error; this is overload protection, not reliable persistence. Existing callers may log and discard this failure; operators must monitor capacity errors. Identical global and instance destination strings are dispatched once. Persistent PostgreSQL storage has no hard quota yet.
+
+Release policy: invalid explicit webhook configuration and failure to initialize an explicitly enabled durable queue now abort startup. This supersedes the earlier startup fallback policy. Runtime storage failures still use bounded memory fallback, which is not durable; monitor errors and capacity. No automatic deletion of pending rows is introduced.
