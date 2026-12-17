@@ -108,6 +108,7 @@ type durableQueue interface {
 // durableDelivery stores, delivers and resumes events. Nil on the producer: off.
 type durableDelivery struct {
 	queue         durableQueue
+	slots         chan struct{}
 	client        *http.Client
 	retryDelays   []time.Duration
 	retention     time.Duration
@@ -146,7 +147,8 @@ func newDurableDelivery(queue durableQueue, loggerWrapper *logger_wrapper.Logger
 	}
 	return &durableDelivery{
 		queue:         queue,
-		client:        &http.Client{Timeout: timeout},
+		slots:         make(chan struct{}, deliveryWorkers),
+		client:        &http.Client{Timeout: timeout, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }},
 		retryDelays:   webhookRetryDelays(loggerWrapper),
 		retention:     webhookRetention(),
 		lease:         lease,
@@ -163,7 +165,15 @@ func (d *durableDelivery) enqueue(url string, body []byte, userID string) bool {
 		d.logError(userID, "[%s] webhook queue unavailable, retrying in memory: %s", userID, redactError(err, url))
 		return false
 	}
-	go d.attempt(id)
+	// If all slots are busy the persistent queue retains the event for the next sweep.
+	select {
+	case d.slots <- struct{}{}:
+		go func() {
+			defer func() { <-d.slots }()
+			d.attemptReserved(id)
+		}()
+	default:
+	}
 	return true
 }
 
@@ -186,6 +196,12 @@ func (d *durableDelivery) delayFor(attempts int) time.Duration {
 // attempt delivers one stored event once, if it is due, not leased and not past
 // the retention.
 func (d *durableDelivery) attempt(id uint) {
+	d.slots <- struct{}{}
+	defer func() { <-d.slots }()
+	d.attemptReserved(id)
+}
+
+func (d *durableDelivery) attemptReserved(id uint) {
 	now := d.now()
 	row, ok, err := d.queue.Lease(id, now, now.Add(d.lease), now.Add(-d.retention))
 	if err != nil {
@@ -196,7 +212,7 @@ func (d *durableDelivery) attempt(id uint) {
 		return
 	}
 	safeURL := withoutSecret(row.URL)
-	responseBody, statusCode, retryable, err := d.post(row.ID, row.URL, row.Body)
+	_, statusCode, retryable, err := d.post(row.ID, row.URL, row.Body)
 	// The wait counts from the end of the attempt: a slow receiver does not eat it.
 	finished := d.now()
 	if err == nil {
@@ -213,7 +229,7 @@ func (d *durableDelivery) attempt(id uint) {
 			d.logError(row.UserID, "[%s] webhook %d refused (status %d) but the refusal was not recorded, it will be tried again: %v", row.UserID, id, statusCode, uerr)
 			return
 		}
-		d.logError(row.UserID, "[%s] webhook refused (status %d), not retried - url: %s, response: %s", row.UserID, statusCode, safeURL, truncateForLog(responseBody))
+		d.logError(row.UserID, "[%s] webhook refused (status %d), not retried - url: %s", row.UserID, statusCode, safeURL)
 		return
 	}
 	attempts := row.Attempts + 1
@@ -364,7 +380,7 @@ func (q *gormQueue) Refused(id uint, reason string, now time.Time) error {
 	db, cancel := q.with(queryTimeout)
 	defer cancel()
 	return db.Model(&WebhookPending{}).Where("id = ?", id).
-		Updates(map[string]interface{}{"status": statusRefused, "last_error": clip(reason), "leased_until": nil, "finished_at": now}).Error
+		Updates(map[string]interface{}{"status": statusRefused, "last_error": clip(reason), "leased_until": nil, "finished_at": now, "body": []byte{}, "url": ""}).Error
 }
 
 func (q *gormQueue) Retry(id uint, attempts int, next time.Time, reason string) error {
@@ -390,8 +406,8 @@ func (q *gormQueue) Expire(now time.Time, retention time.Duration) (int64, error
 	db, cancel := q.with(queryTimeout)
 	defer cancel()
 	res := db.Model(&WebhookPending{}).
-		Where("status = ? AND created_at < ?", statusPending, now.Add(-retention)).
-		Updates(map[string]interface{}{"status": statusExpired, "leased_until": nil, "finished_at": now})
+		Where("status = ? AND created_at < ? AND (leased_until IS NULL OR leased_until <= ?)", statusPending, now.Add(-retention), now).
+		Updates(map[string]interface{}{"status": statusExpired, "leased_until": nil, "finished_at": now, "body": []byte{}, "url": ""})
 	if res.Error != nil {
 		return 0, res.Error
 	}
