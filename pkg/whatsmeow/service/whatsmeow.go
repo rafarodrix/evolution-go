@@ -1323,7 +1323,11 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					} else {
 						// The original event carries the vote message ID and authenticated instance.
 						// Consumers must apply timestamp ordering and deduplicate independently.
+						labels, resolveErr := mycli.pollService.ResolvePollOptions(ctx, vote.InstanceID, vote.PollChatJid, vote.PollMessageID, vote.SelectedOptions)
 						dataMap["pollVote"] = map[string]interface{}{
+							"selectedLabels": labels,
+							"optionsResolved": resolveErr == nil,
+							"voterAlternateJid": evt.Info.SenderAlt.String(),
 							"pollMessageId": vote.PollMessageID,
 							"pollChatJid": vote.PollChatJid,
 							"voteMessageId": vote.VoteMessageID,
@@ -1650,8 +1654,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		// Detecta cliques em botões e emite evento separado "ButtonClick"
 		// Suporta 3 formatos: ButtonsResponseMessage, InteractiveResponseMessage (NativeFlow), TemplateButtonReplyMessage
 		var buttonClickData map[string]interface{}
+		var originalMessageID string
 
 		if resp := evt.Message.GetButtonsResponseMessage(); resp != nil {
+			originalMessageID = resp.GetContextInfo().GetStanzaID()
 			// Legacy buttons response
 			buttonClickData = map[string]interface{}{
 				"buttonId":   resp.GetSelectedButtonID(),
@@ -1660,6 +1666,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			}
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Button click detected (legacy): buttonId=%s, buttonText=%s", mycli.userID, resp.GetSelectedButtonID(), resp.GetSelectedDisplayText())
 		} else if resp := evt.Message.GetInteractiveResponseMessage(); resp != nil {
+			originalMessageID = resp.GetContextInfo().GetStanzaID()
 			// NativeFlow interactive response (quick_reply, cta_url, cta_call, cta_copy)
 			if nf := resp.GetNativeFlowResponseMessage(); nf != nil {
 				buttonId := ""
@@ -1686,6 +1693,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Button click detected (native_flow): name=%s, buttonId=%s, buttonText=%s", mycli.userID, nf.GetName(), buttonId, buttonText)
 			}
 		} else if resp := evt.Message.GetTemplateButtonReplyMessage(); resp != nil {
+			originalMessageID = resp.GetContextInfo().GetStanzaID()
 			// Template button reply
 			buttonClickData = map[string]interface{}{
 				"buttonId":   resp.GetSelectedID(),
@@ -1694,6 +1702,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			}
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Button click detected (template): buttonId=%s, buttonText=%s", mycli.userID, resp.GetSelectedID(), resp.GetSelectedDisplayText())
 		} else if resp := evt.Message.GetListResponseMessage(); resp != nil {
+			originalMessageID = resp.GetContextInfo().GetStanzaID()
 			// List response (single select)
 			buttonClickData = map[string]interface{}{
 				"buttonId":    resp.GetSingleSelectReply().GetSelectedRowID(),
@@ -1705,7 +1714,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 
 		// Se detectou clique em botão, emite evento separado "ButtonClick"
-		if buttonClickData != nil {
+		if buttonClickData != nil && !evt.Info.IsFromMe {
 			buttonClickMap := map[string]interface{}{
 				"event": "ButtonClick",
 				"data": map[string]interface{}{
@@ -1716,6 +1725,8 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					"jid":        dataMap["Sender"],
 					"pushName":   dataMap["PushName"],
 					"messageId":  dataMap["ID"],
+					"originalMessageId": originalMessageID,
+					"senderAlternateJid": evt.Info.SenderAlt.String(),
 					"chat":       dataMap["Chat"],
 					"fromMe":     dataMap["FromMe"],
 					"timestamp":  evt.Info.Timestamp.Unix(),

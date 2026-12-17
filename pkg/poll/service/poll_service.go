@@ -17,6 +17,8 @@ import (
 
 // PollService define a interface para gerenciamento de votos de enquetes
 type PollService interface {
+	RegisterPoll(ctx context.Context, instanceID, chat, messageID, question string, options []string, maxAnswer int) error
+	ResolvePollOptions(ctx context.Context, instanceID, chat, messageID string, hashes []string) ([]string, error)
 	// SavePollVote salva um voto de enquete no banco de dados
 	SavePollVote(ctx context.Context, vote *model.PollVote) error
 
@@ -72,6 +74,16 @@ func (s *pollService) autoMigrate() error {
 		CREATE INDEX IF NOT EXISTS idx_poll_votes_poll_message ON poll_votes(poll_message_id);
 		CREATE INDEX IF NOT EXISTS idx_poll_votes_chat ON poll_votes(poll_chat_jid);
 		CREATE INDEX IF NOT EXISTS idx_poll_votes_voter ON poll_votes(voter_jid);
+		CREATE TABLE IF NOT EXISTS poll_catalog (
+			instance_id VARCHAR(255) NOT NULL,
+			chat_jid VARCHAR(255) NOT NULL,
+			message_id VARCHAR(255) NOT NULL,
+			question TEXT NOT NULL,
+			options TEXT[] NOT NULL,
+			max_answer INTEGER NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY(instance_id, chat_jid, message_id)
+		);
 	`
 
 	s.loggerWrapper.GetLogger("poll-service").LogInfo("[POLL] Running auto-migration...")
@@ -217,6 +229,14 @@ func (s *pollService) GetPollResults(ctx context.Context, pollMessageID string, 
 	if err = rows.Err(); err != nil {
 		s.loggerWrapper.GetLogger("poll-service").LogError("[POLL] Rows iteration error: %v", err)
 		return nil, fmt.Errorf("error iterating votes: %w", err)
+	}
+
+	// A known catalog entry identifies a poll even before its first vote.
+	if knownChat == "" {
+		var chat string
+		err := s.db.QueryRowContext(ctx, "SELECT CASE WHEN count(*) = 1 THEN min(chat_jid) ELSE '' END FROM poll_catalog WHERE instance_id=$1 AND message_id=$2", instanceID, pollMessageID).Scan(&chat)
+		if err != nil { return nil, err }
+		knownChat = chat
 	}
 
 	// Verificar se há votos antes de construir resultado

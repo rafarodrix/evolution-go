@@ -1559,19 +1559,16 @@ func (s *sendService) sendPollWithRetry(data *PollStruct, instance *instance_mod
 		})
 
 		if err != nil {
-			// Check if it's a client disconnection error
-			if strings.Contains(err.Error(), "client disconnected") || strings.Contains(err.Error(), "no active session") {
-				s.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] SendPoll failed due to disconnection on attempt %d/%d: %v", instance.Id, attempt, maxRetries, err)
-				if attempt < maxRetries {
-					waitTime := time.Duration(attempt) * time.Second
-					s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Waiting %v before retry", instance.Id, waitTime)
-					time.Sleep(waitTime)
-					continue
-				}
-			}
-			return nil, err
+			return nil, err // no blind resend after an ambiguous provider call
 		}
 
+		// Provider acceptance must not be turned into a retryable send failure by local catalog storage.
+		if polls := s.whatsmeowService.GetPollService(); polls != nil && message != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := polls.RegisterPoll(ctx, instance.Id, message.Info.Chat.String(), message.Info.ID, data.Question, data.Options, data.MaxAnswer)
+			cancel()
+			if err != nil { s.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Poll accepted; catalog registration failed", instance.Id) }
+		}
 		s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] SendPoll successful on attempt %d", instance.Id, attempt)
 		return message, nil
 	}
