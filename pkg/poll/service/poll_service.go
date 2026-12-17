@@ -17,6 +17,7 @@ import (
 
 // PollService define a interface para gerenciamento de votos de enquetes
 type PollService interface {
+	GetPollOperation(ctx context.Context, instanceID,key string) (*PollOperation,error)
 	FindPollOperation(ctx context.Context, instanceID, key, fingerprint string) (*PollOperation, error)
 	ReservePollOperation(ctx context.Context, instanceID, chat, messageID, question string, options []string, maxAnswer int, key, fingerprint string) (*PollOperation, bool, error)
 	PreparePoll(ctx context.Context, instanceID, chat, messageID, question string, options []string, maxAnswer int) error

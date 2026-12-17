@@ -2,6 +2,8 @@ package send_handler
 
 import (
 	"encoding/base64"
+	"errors"
+	poll_service "github.com/evolution-foundation/evolution-go/pkg/poll/service"
 	"io"
 	"net/http"
 	"strconv"
@@ -325,9 +327,17 @@ func (s *sendHandler) SendPoll(ctx *gin.Context) {
 		return
 	}
 
+	if len(data.IdempotencyKey)>128 || strings.TrimSpace(data.IdempotencyKey)!=data.IdempotencyKey {
+		ctx.JSON(http.StatusBadRequest,gin.H{"error":"invalid idempotencyKey"})
+		return
+	}
 	message, err := s.sendMessageService.SendPoll(data, instance)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		if errors.Is(err,poll_service.ErrPollIdempotencyConflict) {
+			ctx.JSON(http.StatusConflict,gin.H{"error":"idempotency key belongs to another request"})
+			return
+		}
+		ctx.JSON(http.StatusServiceUnavailable,gin.H{"error":"poll operation unavailable; consult operation before retrying"})
 		return
 	}
 

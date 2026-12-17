@@ -3,6 +3,8 @@ package poll_handler
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	poll_model "github.com/evolution-foundation/evolution-go/pkg/poll/model"
@@ -100,4 +102,32 @@ func (h *PollHandler) GetPollResults(c *gin.Context) {
 
 	h.loggerWrapper.GetLogger("poll-handler").LogInfo("[POLL] Returning %d votes for poll %s", results.TotalVotes, pollMessageID)
 	c.JSON(http.StatusOK, results)
+}
+
+// GetPollOperation is scoped exclusively to the authenticated instance.
+func (h *PollHandler) GetPollOperation(c *gin.Context) {
+	raw,ok:=c.Get("instance")
+	instance,valid:=raw.(*instance_model.Instance)
+	if !ok || !valid || instance==nil || instance.Id=="" {
+		c.JSON(http.StatusUnauthorized,gin.H{"error":"authentication required"})
+		return
+	}
+	key:=c.Query("idempotencyKey")
+	if key=="" || len(key)>128 || strings.TrimSpace(key)!=key {
+		c.JSON(http.StatusBadRequest,gin.H{"error":"invalid idempotencyKey"})
+		return
+	}
+	c.Header("Cache-Control","no-store")
+	op,err:=h.pollService.GetPollOperation(c.Request.Context(),instance.Id,key)
+	if err!=nil {
+		c.JSON(http.StatusServiceUnavailable,gin.H{"error":"operation storage unavailable"})
+		return
+	}
+	if op==nil {
+		c.JSON(http.StatusNotFound,gin.H{"error":"operation not found"})
+		return
+	}
+	status:=http.StatusAccepted
+	if op.State=="accepted" { status=http.StatusOK }
+	c.JSON(status,gin.H{"data":op})
 }
