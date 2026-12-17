@@ -1743,6 +1743,7 @@ func mapKeyType(keyType string) string {
 }
 
 func (s *sendService) SendButton(data *ButtonStruct, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	if err := validateInteractiveButtons(data); err != nil { return nil, err }
 	client, err := s.ensureClientConnected(instance.Id)
 	if err != nil {
 		return nil, err
@@ -1859,7 +1860,7 @@ func (s *sendService) SendButton(data *ButtonStruct, instance *instance_model.In
 
 	// MessageSecret (32 random bytes) — required for iOS to render interactive messages.
 	btnMsgSecret := make([]byte, 32)
-	_, _ = crypto_rand.Read(btnMsgSecret)
+	if _, err := crypto_rand.Read(btnMsgSecret); err != nil { return nil, fmt.Errorf("interactive message secret unavailable: %w", err) }
 
 	var msg *waE2E.Message
 	var msgType string
@@ -2254,6 +2255,8 @@ func sectionsToString(data *ListStruct) (string, error) {
 }
 
 func (s *sendService) SendList(data *ListStruct, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	rowIDs, err := interactiveListIDs(data)
+	if err != nil { return nil, err }
 	// Legacy ListMessage format - works on iOS, Android and Web
 	// Matching PAPI Node.js default (non-modern) path exactly
 
@@ -2264,7 +2267,7 @@ func (s *sendService) SendList(data *ListStruct, instance *instance_model.Instan
 
 	// Build sections in legacy ListMessage format
 	var sections []*waE2E.ListMessage_Section
-	for _, sec := range data.Sections {
+	for sectionIndex, sec := range data.Sections {
 		sectionTitle := sec.Title
 		if sectionTitle == "" {
 			sectionTitle = " "
@@ -2275,10 +2278,7 @@ func (s *sendService) SendList(data *ListStruct, instance *instance_model.Instan
 			if rowTitle == "" {
 				rowTitle = " "
 			}
-			rowId := r.RowId
-			if rowId == "" {
-				rowId = fmt.Sprintf("row_%d_%d", i, len(rows))
-			}
+			rowId := rowIDs[sectionIndex][i]
 			rows = append(rows, &waE2E.ListMessage_Row{
 				Title:       proto.String(rowTitle),
 				Description: proto.String(r.Description),
@@ -2304,7 +2304,7 @@ func (s *sendService) SendList(data *ListStruct, instance *instance_model.Instan
 	// Wrap ListMessage in DocumentWithCaptionMessage (Baileys PR #36) so modern WhatsApp renders it.
 	// MessageSecret (32 random bytes) is required for iOS rendering.
 	listMsgSecret := make([]byte, 32)
-	_, _ = crypto_rand.Read(listMsgSecret)
+	if _, err := crypto_rand.Read(listMsgSecret); err != nil { return nil, fmt.Errorf("list message secret unavailable: %w", err) }
 
 	msg := &waE2E.Message{
 		DocumentWithCaptionMessage: &waE2E.FutureProofMessage{
