@@ -13,3 +13,5 @@ GET /polls/operations?idempotencyKey=event-1
 POST /send/poll with the same idempotencyKey and unchanged request returns the existing operation. A different request with that key returns 409. The key is scoped to the authenticated instance. Consumers should retain the original key and request. A 503 does not establish that no message was sent.
 
 Legacy sends without keys do not receive the same cross-request protection. Automatic evidence-based reconciliation is not yet implemented. The operation lookup does not contact the provider. No production deployment has been performed.
+
+An authenticated inbound vote can reconcile a dispatching poll only when the original creation key is marked from-me, the vote decrypts, its nonempty selections resolve against the exact instance/chat/message catalog, and storage succeeds. This does not resend the poll or prove delivery to all recipients. Missing or ambiguous evidence leaves the operation pending. Consumer timestamp ordering remains necessary.

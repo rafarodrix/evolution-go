@@ -31,8 +31,7 @@ docker/
 *.sh
 Makefile
 
-# Test files
-*_test.go
+# Test binaries only; source tests must reach the build stage for qualification.
 *.test
 
 # Manager/dist é necessário - serve arquivos estáticos do frontend React

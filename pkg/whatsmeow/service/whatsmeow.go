@@ -1326,6 +1326,13 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 						// The original event carries the vote message ID and authenticated instance.
 						// Consumers must apply timestamp ordering and deduplicate independently.
 						labels, resolveErr := mycli.pollService.ResolvePollOptions(ctx, vote.InstanceID, vote.PollChatJid, vote.PollMessageID, vote.SelectedOptions)
+						// Only an authenticated, decrypted, nonempty vote for our exact
+						// catalog identity is evidence that an uncertain poll was sent.
+						if pollKey.GetFromMe() && resolveErr == nil && len(labels) > 0 {
+							if err := mycli.pollService.MarkPollAccepted(ctx, vote.InstanceID, vote.PollChatJid, vote.PollMessageID); err != nil {
+								mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Poll acceptance reconciliation unavailable", mycli.userID)
+							}
+						}
 						dataMap["pollVote"] = map[string]interface{}{
 							"selectedLabels": labels,
 							"optionsResolved": resolveErr == nil,
@@ -1423,6 +1430,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				var extension string
 				var mimeType string
 				var mediaSize int64
+				var originalStickerSize int
 
 				// Create context with timeout for large files
 				downloadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -1473,6 +1481,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					}
 
 					if err == nil {
+						originalStickerSize = len(data)
 						webpReader := bytes.NewReader(data)
 						img, decErr := webp.Decode(webpReader)
 						if decErr != nil {
@@ -1492,32 +1501,38 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					}
 					// Handle associated child media messages
 				} else if associatedImg != nil {
-					data, err = mycli.WAClient.Download(context.Background(), associatedImg)
+					data, err = mycli.WAClient.Download(downloadCtx, associatedImg)
+					mediaSize = int64(associatedImg.GetFileLength())
 					extension = ".jpg"
 					mimeType = "image/jpeg"
 					mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Processing associated child image message", mycli.userID)
 				} else if associatedAudio != nil {
-					data, err = mycli.WAClient.Download(context.Background(), associatedAudio)
+					data, err = mycli.WAClient.Download(downloadCtx, associatedAudio)
+					mediaSize = int64(associatedAudio.GetFileLength())
 					extension = ".ogg"
 					mimeType = "audio/ogg"
 					mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Processing associated child audio message", mycli.userID)
 				} else if associatedDocument != nil {
-					data, err = mycli.WAClient.Download(context.Background(), associatedDocument)
+					data, err = mycli.WAClient.Download(downloadCtx, associatedDocument)
+					mediaSize = int64(associatedDocument.GetFileLength())
 					extension = getExtensionFromMimeType(associatedDocument.GetMimetype())
 					mimeType = associatedDocument.GetMimetype()
 					mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Processing associated child document message", mycli.userID)
 				} else if associatedVideo != nil {
-					data, err = mycli.WAClient.Download(context.Background(), associatedVideo)
+					data, err = mycli.WAClient.Download(downloadCtx, associatedVideo)
+					mediaSize = int64(associatedVideo.GetFileLength())
 					extension = ".mp4"
 					mimeType = "video/mp4"
 					mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Processing associated child video message", mycli.userID)
 				} else if associatedSticker != nil {
-					data, err = mycli.WAClient.Download(context.Background(), associatedSticker)
+					data, err = mycli.WAClient.Download(downloadCtx, associatedSticker)
+					mediaSize = int64(associatedSticker.GetFileLength())
 					extension = ".png"
 					mimeType = "image/png"
 					mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Processing associated child sticker message", mycli.userID)
 
 					if err == nil {
+						originalStickerSize = len(data)
 						webpReader := bytes.NewReader(data)
 						img, decErr := webp.Decode(webpReader)
 						if decErr != nil {
@@ -1551,11 +1566,15 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Continuing message processing without media download - ID: %s", mycli.userID, evt.Info.ID)
 				} else {
 					actualSize := len(data)
-					mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Media download successful - ID: %s, Expected: %d bytes, Actual: %d bytes, Duration: %v", mycli.userID, evt.Info.ID, mediaSize, actualSize, downloadDuration)
+					downloadedSize := actualSize
+					if originalStickerSize > 0 {
+						downloadedSize = originalStickerSize
+					}
+					mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Media download successful - ID: %s, Expected: %d bytes, Downloaded: %d bytes, Output: %d bytes, Duration: %v", mycli.userID, evt.Info.ID, mediaSize, downloadedSize, actualSize, downloadDuration)
 
 					// Check for size mismatch
-					if mediaSize > 0 && int64(actualSize) != mediaSize {
-						mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Size mismatch detected - ID: %s, Expected: %d, Got: %d", mycli.userID, evt.Info.ID, mediaSize, actualSize)
+					if mediaSize > 0 && int64(downloadedSize) != mediaSize {
+						mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Size mismatch detected - ID: %s, Expected: %d, Got: %d", mycli.userID, evt.Info.ID, mediaSize, downloadedSize)
 					}
 
 					// Log large file processing
@@ -1586,7 +1605,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 							// Continue processing without storage URL
 							mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Continuing message processing without S3 URL - ID: %s", mycli.userID, evt.Info.ID)
 						} else {
-							mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] S3/Minio upload successful - ID: %s, Size: %d bytes, Duration: %v, URL: %s", mycli.userID, evt.Info.ID, len(data), storageDuration, mediaURL)
+							mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] S3/Minio upload successful - ID: %s, Size: %d bytes, Duration: %v", mycli.userID, evt.Info.ID, len(data), storageDuration)
 							messageMap["mediaUrl"] = mediaURL
 							messageMap["mimetype"] = mimeType
 						}
