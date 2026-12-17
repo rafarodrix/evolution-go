@@ -300,11 +300,6 @@ func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instanc
 }
 
 func (i instances) Reconnect(instance *instance_model.Instance) error {
-	_, err := i.ensureClientConnected(instance.Id)
-	if err != nil {
-		return err
-	}
-
 	return i.whatsmeowService.ReconnectClient(instance.Id)
 }
 
@@ -629,19 +624,7 @@ func (i instances) RemoveProxy(id string) error {
 }
 
 func (i instances) ForceReconnect(instanceId string, number string) error {
-	release,ok:=i.clientPointer.TryOperation(instanceId)
-	if !ok { return fmt.Errorf("instance lifecycle operation in progress") }
-	if client:=i.clientPointer.Client(instanceId);client!=nil && client.IsConnected() && client.IsLoggedIn() {
-		release()
-		return fmt.Errorf("client already connected")
-	}
-	ctx,cancel:=context.WithTimeout(context.Background(),30*time.Second)
-	defer cancel()
-	if err:=i.clientPointer.StopAndWait(ctx,instanceId);err!=nil { release();return err }
-	err:=i.whatsmeowService.ForceUpdateJid(instanceId,number)
-	release()
-	if err!=nil { return err }
-	return i.whatsmeowService.StartInstance(instanceId)
+	return i.whatsmeowService.ForceReconnectClient(instanceId,number)
 }
 
 func (i instances) GetInstanceByToken(token string) (*instance_model.Instance, error) {

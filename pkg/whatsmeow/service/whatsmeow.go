@@ -52,6 +52,7 @@ import (
 
 type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
+	ForceReconnectClient(instanceId string, number string) error
 	ConnectOnStartup(clientName string)
 	StartInstance(instanceId string) error
 	ReconnectClient(instanceId string) error
@@ -182,6 +183,18 @@ func (w whatsmeowService) ReconnectClient(instanceId string) error {
 	defer cancel()
 	if err:=w.clientPointer.StopAndWait(ctx,instanceId);err!=nil { return fmt.Errorf("previous connection is still stopping: %w",err) }
 	if err:=w.instanceRepository.UpdateConnected(instanceId,false,"Reconnecting");err!=nil { return err }
+	return w.startInstance(instanceId)
+}
+
+func (w whatsmeowService) ForceReconnectClient(instanceId string, number string) error {
+	release,ok:=w.clientPointer.TryOperation(instanceId)
+	if !ok { return fmt.Errorf("instance lifecycle operation in progress") }
+	defer release()
+	if client:=w.clientPointer.Client(instanceId);client!=nil && client.IsConnected() && client.IsLoggedIn() { return fmt.Errorf("client already connected") }
+	ctx,cancel:=context.WithTimeout(context.Background(),30*time.Second)
+	defer cancel()
+	if err:=w.clientPointer.StopAndWait(ctx,instanceId);err!=nil { return err }
+	if err:=w.ForceUpdateJid(instanceId,number);err!=nil { return err }
 	return w.startInstance(instanceId)
 }
 
@@ -326,8 +339,8 @@ func (w whatsmeowService) runClient(cd *ClientData, session *connection.Session)
 	defer func(){
 		session.Stop()
 		if client!=nil {
-			if mycli!=nil && mycli.eventHandlerID!=0 { client.RemoveEventHandler(mycli.eventHandlerID) }
 			client.Disconnect()
+			if mycli!=nil && mycli.eventHandlerID!=0 { client.RemoveEventHandler(mycli.eventHandlerID) }
 		}
 		session.WaitWorkers()
 		w.userInfoCache.Delete(cd.Instance.Token)
@@ -587,7 +600,7 @@ func (w whatsmeowService) runClient(cd *ClientData, session *connection.Session)
 
 func schedulePresenceUpdates(mycli *MyClient) {
 	ticker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
+	defer func(){ ticker.Stop() }()
 
 	for {
 		select {
@@ -625,7 +638,7 @@ func processPresenceUpdates(mycli *MyClient) {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Marked self as unavailable", mycli.userID)
 		}
 
-		time.Sleep(time.Duration(1+rand.Intn(5)) * time.Second)
+		select { case <-mycli.session.Stopping(): return; case <-time.After(time.Duration(1+rand.Intn(5))*time.Second): }
 
 		err = mycli.WAClient.SendPresence(context.Background(), types.PresenceAvailable)
 		if err != nil {
@@ -660,6 +673,7 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 		select { case <-mycli.session.Stopping(): return; default: }
 		instanceID := mycli.userID
 		for i, code := range codes {
+			select { case <-mycli.session.Stopping(): return; default: }
 			// A successful pair (Store.ID set) or an in-flight passkey ceremony
 			// supersedes QR — stop rotating WITHOUT tearing down. Store.ID stays
 			// nil throughout a passkey ceremony (it is only set at PairSuccess),
@@ -2275,7 +2289,9 @@ func (w whatsmeowService) StartInstance(instanceId string) error {
 }
 
 func (w whatsmeowService) startInstance(instanceId string) error {
-	if w.clientPointer.Current(instanceId)!=nil { return nil }
+	if session:=w.clientPointer.Current(instanceId);session!=nil {
+		select { case <-session.Stopping(): return fmt.Errorf("instance is still stopping"); default: return nil }
+	}
 	instance, err := w.instanceRepository.GetInstanceByID(instanceId)
 	if err != nil {
 		return err
