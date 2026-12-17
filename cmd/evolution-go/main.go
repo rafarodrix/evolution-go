@@ -1,6 +1,9 @@
 package main
 
 import (
+	"go.mau.fi/whatsmeow/store"
+	"crypto/subtle"
+	"github.com/evolution-foundation/evolution-go/pkg/connection"
 	"context"
 	"database/sql"
 	"flag"
@@ -17,7 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gomessguii/logger"
 	"github.com/joho/godotenv"
-	"go.mau.fi/whatsmeow"
+
 	"gorm.io/gorm"
 	_ "modernc.org/sqlite"
 
@@ -69,6 +72,7 @@ import (
 var devMode = flag.Bool("dev", false, "Enable development mode")
 
 var version = "0.0.0"
+var revision = "unknown"
 
 func init() {
 	// ldflags -X main.version= sets this at compile time.
@@ -82,9 +86,7 @@ func init() {
 	}
 }
 
-func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, conn *amqp.Connection, exPath string, runtimeCtx *core.RuntimeContext) *gin.Engine {
-	killChannel := make(map[string](chan bool))
-	clientPointer := make(map[string]*whatsmeow.Client)
+func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, conn *amqp.Connection, exPath string, runtimeCtx *core.RuntimeContext, clientPointer *connection.Registry) *gin.Engine {
 
 	loggerWrapper := logger_wrapper.NewLoggerManager(config)
 
@@ -131,14 +133,17 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 
 	webhookProducer := webhook_producer.NewWebhookProducer(config.WebhookUrl, loggerWrapper)
 	// WEBHOOK_DURABLE_QUEUE=true: every event is stored before delivery and
-	// resumed after a restart; if the table cannot be created it falls back to
-	// the in-memory retry.
-	if webhook_producer.DurableQueueEnabled() {
+	// resumed after a restart; explicit durable configuration must initialize successfully.
+	if err := webhook_producer.ValidateQueueSettings(); err != nil {
+		log.Fatalf("Invalid webhook configuration: %v", err)
+	} else if webhook_producer.DurableQueueEnabled() {
 		if err := webhook_producer.EnableDurableQueue(webhookProducer, db); err != nil {
-			logger.LogError("Durable webhook queue disabled, retrying in memory only: %v", err)
+			log.Fatal("Durable webhook queue initialization failed (check database and key configuration)")
 		} else {
 			logger.LogInfo("Durable webhook queue enabled")
 		}
+	} else {
+		logger.LogInfo("Durable webhook queue not enabled; using in-memory delivery")
 	}
 	websocketProducer := websocket_producer.NewWebsocketProducer(loggerWrapper)
 
@@ -180,7 +185,6 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 		message_repository.NewMessageRepository(db),
 		labelRepository,
 		config,
-		killChannel,
 		clientPointer,
 		rabbitmqProducer,
 		webhookProducer,
@@ -194,7 +198,6 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 	)
 	instanceService := instance_service.NewInstanceService(
 		instanceRepository,
-		killChannel,
 		clientPointer,
 		whatsmeowService,
 		config,
@@ -258,12 +261,22 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 		go whatsmeowService.ConnectOnStartup(config.ClientName)
 	}
 
+	r.GET("/server/connections", func(c *gin.Context) {
+		if config.GlobalApiKey == "" || subtle.ConstantTimeCompare([]byte(c.GetHeader("apikey")), []byte(config.GlobalApiKey)) != 1 {
+			c.AbortWithStatus(http.StatusUnauthorized)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		stats := clientPointer.Stats()
+		c.JSON(http.StatusOK, gin.H{"starting": stats.Starting, "published": stats.Published, "stopping": stats.Stopping})
+	})
+
 	r.GET("/ws", func(c *gin.Context) {
 		token := c.Query("token")
 		instanceId := c.Query("instanceId")
 
 		if token != config.GlobalApiKey {
-			logger.LogError("Token inválido: %s", token)
+			logger.LogError("Invalid websocket authentication token")
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Token inválido"})
 			return
 		}
@@ -352,8 +365,12 @@ func main() {
 	}
 
 	cfg := config.Load()
+	// Apply explicit protocol override once before any client is created.
+	if cfg.WhatsappVersionMajor > 0 && cfg.WhatsappVersionMinor > 0 && cfg.WhatsappVersionPatch > 0 {
+		store.SetWAVersion(store.WAVersionContainer{uint32(cfg.WhatsappVersionMajor), uint32(cfg.WhatsappVersionMinor), uint32(cfg.WhatsappVersionPatch)})
+	}
 
-	logger.LogInfo("Starting Evolution GO version %s", version)
+	logger.LogInfo("Starting Evolution GO version %s (revision %s)", version, revision)
 
 	startTime := time.Now()
 
@@ -418,7 +435,8 @@ func main() {
 		logger.LogInfo("RabbitMQ URL not configured, skipping RabbitMQ connection")
 	}
 
-	r := setupRouter(db, authDB, sqliteDB, cfg, conn, exPath, runtimeCtx)
+	clientRegistry := connection.NewRegistry()
+	r := setupRouter(db, authDB, sqliteDB, cfg, conn, exPath, runtimeCtx, clientRegistry)
 
 	// Graceful shutdown with heartbeat
 	heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
@@ -456,5 +474,10 @@ func main() {
 		logger.LogError("[SHUTDOWN] Server forced to shutdown: %v", err)
 	}
 
+	sessionCtx, sessionCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer sessionCancel()
+	if err := clientRegistry.Shutdown(sessionCtx); err != nil {
+		logger.LogError("[SHUTDOWN] Connection cleanup exceeded deadline")
+	}
 	logger.LogInfo("[SHUTDOWN] Server exited")
 }

@@ -1,6 +1,7 @@
 package send_service
 
 import (
+	"github.com/evolution-foundation/evolution-go/pkg/connection"
 	"bytes"
 	"context"
 	crypto_rand "crypto/rand"
@@ -54,7 +55,7 @@ type SendService interface {
 }
 
 type sendService struct {
-	clientPointer    map[string]*whatsmeow.Client
+	clientPointer    *connection.Registry
 	whatsmeowService whatsmeow_service.WhatsmeowService
 	config           *config.Config
 	loggerWrapper    *logger_wrapper.LoggerManager
@@ -385,7 +386,7 @@ type MessageSendStruct struct {
 }
 
 func (s *sendService) ensureClientConnected(instanceId string) (*whatsmeow.Client, error) {
-	client := s.clientPointer[instanceId]
+	client := s.clientPointer.Client(instanceId)
 	s.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Checking client connection status - Client exists: %v", instanceId, client != nil)
 
 	if client == nil {
@@ -399,7 +400,7 @@ func (s *sendService) ensureClientConnected(instanceId string) (*whatsmeow.Clien
 		s.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Instance started, waiting 2 seconds...", instanceId)
 		time.Sleep(2 * time.Second)
 
-		client = s.clientPointer[instanceId]
+		client = s.clientPointer.Client(instanceId)
 		s.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Checking new client - Exists: %v, Connected: %v",
 			instanceId,
 			client != nil,
@@ -2179,6 +2180,8 @@ func makePDFThumbnail(fileData []byte, maxWidth int) []byte {
 }
 
 func sectionsToString(data *ListStruct) (string, error) {
+	ids,err:=interactiveListIDs(data)
+	if err!=nil {return "",err}
 	type row struct {
 		Header      string `json:"header"`
 		Title       string `json:"title"`
@@ -2199,14 +2202,14 @@ func sectionsToString(data *ListStruct) (string, error) {
 
 	sections := []listSection{}
 
-	for _, s := range data.Sections {
+	for i, s := range data.Sections {
 		sectionTitle := s.Title
 		if sectionTitle == "" {
 			sectionTitle = " "
 		}
 		rows := []row{}
 
-		for _, r := range s.Rows {
+		for j, r := range s.Rows {
 			rowTitle := r.Title
 			if rowTitle == "" {
 				rowTitle = " "
@@ -2215,10 +2218,7 @@ func sectionsToString(data *ListStruct) (string, error) {
 			if rowDesc == "" {
 				rowDesc = " "
 			}
-			rowId := r.RowId
-			if rowId == "" {
-				rowId = fmt.Sprintf("row_%d", len(rows))
-			}
+			rowId := ids[i][j]
 			rows = append(rows, row{
 				Header:      rowTitle,
 				Title:       rowTitle,
@@ -2367,9 +2367,18 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 
 	s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Recipient validated: %s (Server: %s)", instance.Id, recipient.String(), recipient.Server)
 
+	session := s.clientPointer.Current(instance.Id)
+	if session == nil || !session.Enter() { return nil, fmt.Errorf("no active session found") }
+	defer session.Leave()
+	client := session.Client()
+	if client == nil || !client.IsConnected() || client.Store.ID == nil {
+		return nil, fmt.Errorf("no active session found")
+	}
+	sender := *client.Store.ID
+
 	var message string
 	if data.Id == "" {
-		message = s.clientPointer[instance.Id].GenerateMessageID()
+		message = client.GenerateMessageID()
 	} else {
 		message = data.Id
 	}
@@ -2380,20 +2389,26 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 			media = "audio"
 		}
 
-		err := s.clientPointer[instance.Id].SendChatPresence(context.Background(), recipient, types.ChatPresence("composing"), types.ChatPresenceMedia(media))
+		err := client.SendChatPresence(session.Context(), recipient, types.ChatPresence("composing"), types.ChatPresenceMedia(media))
 		if err != nil {
 			return nil, err
 		}
 
-		time.Sleep(time.Duration(data.Delay) * time.Millisecond)
+		select { case <-session.Stopping(): return nil, fmt.Errorf("session stopped before dispatch"); case <-time.After(time.Duration(data.Delay)*time.Millisecond): }
 
-		err = s.clientPointer[instance.Id].SendChatPresence(context.Background(), recipient, types.ChatPresence("paused"), types.ChatPresenceMedia(media))
+		err = client.SendChatPresence(session.Context(), recipient, types.ChatPresence("paused"), types.ChatPresenceMedia(media))
 		if err != nil {
 			return nil, err
 		}
 	}
 
+	if msg == nil { return nil, fmt.Errorf("message payload required") }
 	isMedia := false
+	// Resolve wrappers once so mentions, replies and forwarding target the actual payload.
+	content := msg
+	if wrapped := msg.GetDocumentWithCaptionMessage().GetMessage(); wrapped != nil {
+		content = wrapped
+	}
 
 	if data.Quoted.MessageID != "" {
 		switch messageType {
@@ -2438,7 +2453,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 					Participant:   proto.String(data.Quoted.Participant),
 					QuotedMessage: &waE2E.Message{Conversation: proto.String("")},
 				}
-			} else if msg.DocumentWithCaptionMessage != nil {
+			} else if msg.GetDocumentWithCaptionMessage().GetMessage().GetDocumentMessage() != nil {
 				msg.DocumentWithCaptionMessage.Message.DocumentMessage.ContextInfo = &waE2E.ContextInfo{
 					StanzaID:      proto.String(data.Quoted.MessageID),
 					Participant:   proto.String(data.Quoted.Participant),
@@ -2541,7 +2556,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		case "DocumentMessage":
 			if msg.DocumentMessage != nil {
 				msg.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
-			} else if msg.DocumentWithCaptionMessage != nil {
+			} else if msg.GetDocumentWithCaptionMessage().GetMessage().GetDocumentMessage() != nil {
 				msg.DocumentWithCaptionMessage.Message.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
 			}
 			isMedia = true
@@ -2634,130 +2649,18 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		}
 	}
 
-	isGroup := strings.Contains(data.Number, "@g.us")
-	isNewsletter := strings.Contains(data.Number, "@newsletter")
-
-	// Only try to get participants for actual groups, not newsletters
-	if isGroup && !isNewsletter {
-		if data.MentionAll {
-			groupInfo, err := s.clientPointer[instance.Id].GetGroupInfo(context.Background(), recipient)
-			if err != nil {
-				return nil, err
-			}
-
-			var mentionedJIDs []string
+	// Explicit mentions take precedence; preserve existing reply/forwarding context.
+	if recipient.Server == types.GroupServer {
+		mentionedJIDs := data.MentionedJID
+		if len(mentionedJIDs)==0 && data.MentionAll {
+			groupInfo, err := client.GetGroupInfo(session.Context(), recipient)
+			if err != nil { return nil, err }
 			for _, participant := range groupInfo.Participants {
-				mentionedJIDs = append(mentionedJIDs, participant.JID.String())
+				if jid:=participantMentionJID(participant); jid!="" { mentionedJIDs=append(mentionedJIDs,jid) }
 			}
-
-			switch messageType {
-			case "ExtendedTextMessage":
-				if msg.ExtendedTextMessage.ContextInfo == nil {
-					msg.ExtendedTextMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.ExtendedTextMessage.ContextInfo.MentionedJID = mentionedJIDs
-			case "ImageMessage":
-				if msg.ImageMessage.ContextInfo == nil {
-					msg.ImageMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.ImageMessage.ContextInfo.MentionedJID = mentionedJIDs
-			case "VideoMessage":
-				if msg.VideoMessage.ContextInfo == nil {
-					msg.VideoMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.VideoMessage.ContextInfo.MentionedJID = mentionedJIDs
-			case "PtvMessage":
-				if msg.PtvMessage.ContextInfo == nil {
-					msg.PtvMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.PtvMessage.ContextInfo.MentionedJID = mentionedJIDs
-			case "AudioMessage":
-				if msg.AudioMessage.ContextInfo == nil {
-					msg.AudioMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.AudioMessage.ContextInfo.MentionedJID = mentionedJIDs
-			case "DocumentMessage":
-				if msg.DocumentMessage.ContextInfo == nil {
-					msg.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.DocumentMessage.ContextInfo.MentionedJID = mentionedJIDs
-			case "PollCreationMessage":
-				if msg.PollCreationMessage.ContextInfo == nil {
-					msg.PollCreationMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.PollCreationMessage.ContextInfo.MentionedJID = mentionedJIDs
-			case "StickerMessage":
-				if msg.StickerMessage.ContextInfo == nil {
-					msg.StickerMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.StickerMessage.ContextInfo.MentionedJID = mentionedJIDs
-			case "LocationMessage":
-				if msg.LocationMessage.ContextInfo == nil {
-					msg.LocationMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.LocationMessage.ContextInfo.MentionedJID = mentionedJIDs
-			case "ContactMessage":
-				if msg.ContactMessage.ContextInfo == nil {
-					msg.ContactMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.ContactMessage.ContextInfo.MentionedJID = mentionedJIDs
-			}
-
 		}
-
-		if len(data.MentionedJID) > 0 {
-			switch messageType {
-			case "ExtendedTextMessage":
-				if msg.ExtendedTextMessage.ContextInfo == nil {
-					msg.ExtendedTextMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.ExtendedTextMessage.ContextInfo.MentionedJID = data.MentionedJID
-			case "ImageMessage":
-				if msg.ImageMessage.ContextInfo == nil {
-					msg.ImageMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.ImageMessage.ContextInfo.MentionedJID = data.MentionedJID
-			case "VideoMessage":
-				if msg.VideoMessage.ContextInfo == nil {
-					msg.VideoMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.VideoMessage.ContextInfo.MentionedJID = data.MentionedJID
-			case "PtvMessage":
-				if msg.PtvMessage.ContextInfo == nil {
-					msg.PtvMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.PtvMessage.ContextInfo.MentionedJID = data.MentionedJID
-			case "AudioMessage":
-				if msg.AudioMessage.ContextInfo == nil {
-					msg.AudioMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.AudioMessage.ContextInfo.MentionedJID = data.MentionedJID
-			case "DocumentMessage":
-				if msg.DocumentMessage.ContextInfo == nil {
-					msg.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.DocumentMessage.ContextInfo.MentionedJID = data.MentionedJID
-			case "PollCreationMessage":
-				if msg.PollCreationMessage.ContextInfo == nil {
-					msg.PollCreationMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.PollCreationMessage.ContextInfo.MentionedJID = data.MentionedJID
-			case "StickerMessage":
-				if msg.StickerMessage.ContextInfo == nil {
-					msg.StickerMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.StickerMessage.ContextInfo.MentionedJID = data.MentionedJID
-			case "LocationMessage":
-				if msg.LocationMessage.ContextInfo == nil {
-					msg.LocationMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.LocationMessage.ContextInfo.MentionedJID = data.MentionedJID
-			case "ContactMessage":
-				if msg.ContactMessage.ContextInfo == nil {
-					msg.ContactMessage.ContextInfo = &waE2E.ContextInfo{}
-				}
-				msg.ContactMessage.ContextInfo.MentionedJID = data.MentionedJID
-			}
+		if len(mentionedJIDs)>0 && !setMessageMentionedJIDs(msg,mentionedJIDs) {
+			return nil,fmt.Errorf("message does not support mentions")
 		}
 	}
 
@@ -2779,6 +2682,11 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		sendExtra.AdditionalNodes = data.AdditionalNodes
 	}
 
+	if s.clientPointer.Client(instance.Id) != client || !client.IsConnected() {
+		return nil, fmt.Errorf("connection changed before dispatch")
+	}
+	// Preserve the existing wire format while applying metadata to wrapped interactive payloads.
+	if err := applyInteractiveForwarding(content, messageType, data.ForwardingScore); err != nil { return nil, err }
 	var pollOperation *poll_service.PollOperation
 	if data.PollIntent != nil {
 		polls := s.whatsmeowService.GetPollService()
@@ -2799,7 +2707,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 			if err!=nil { return nil,fmt.Errorf("poll intent reservation failed: %w",err) }
 		}
 	}
-	response, err := s.clientPointer[instance.Id].SendMessage(context.Background(), recipient, msg, sendExtra)
+	response, err := client.SendMessage(session.Context(), recipient, msg, sendExtra)
 	if err != nil {
 		s.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error sending message: %v", instance.Id, err)
 		if pollOperation!=nil { return &MessageSendStruct{PollOperation:pollOperation},nil }
@@ -2817,7 +2725,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 	messageInfo := types.MessageInfo{
 		MessageSource: types.MessageSource{
 			Chat:     recipient,
-			Sender:   *s.clientPointer[instance.Id].Store.ID,
+			Sender:   sender,
 			IsFromMe: true,
 			IsGroup:  isGroup,
 		},
@@ -2872,15 +2780,15 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		sticker := msg.GetStickerMessage()
 
 		if img != nil {
-			data, err = s.clientPointer[instance.Id].Download(context.Background(), img)
+			data, err = client.Download(session.Context(), img)
 		} else if audio != nil {
-			data, err = s.clientPointer[instance.Id].Download(context.Background(), audio)
+			data, err = client.Download(session.Context(), audio)
 		} else if document != nil {
-			data, err = s.clientPointer[instance.Id].Download(context.Background(), document)
+			data, err = client.Download(session.Context(), document)
 		} else if video != nil {
-			data, err = s.clientPointer[instance.Id].Download(context.Background(), video)
+			data, err = client.Download(session.Context(), video)
 		} else if sticker != nil {
-			data, err = s.clientPointer[instance.Id].Download(context.Background(), sticker)
+			data, err = client.Download(session.Context(), sticker)
 
 			webpReader := bytes.NewReader(data)
 			img, err := webp.Decode(webpReader)
@@ -3403,7 +3311,7 @@ func (s *sendService) sendStatusWebhook(messageSent *MessageSendStruct, instance
 }
 
 func NewSendService(
-	clientPointer map[string]*whatsmeow.Client,
+	clientPointer *connection.Registry,
 	whatsmeowService whatsmeow_service.WhatsmeowService,
 	config *config.Config,
 	loggerWrapper *logger_wrapper.LoggerManager,

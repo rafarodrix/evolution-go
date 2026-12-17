@@ -1,0 +1,11 @@
+# Merge with the reviewed existing production Compose, never use alone.
+services:
+  evolution-go:
+    stop_grace_period: 50s
+    environment:
+      WEBHOOK_DURABLE_QUEUE: "${WEBHOOK_DURABLE_QUEUE:-false}"
+      WEBHOOK_QUEUE_KEY: "${WEBHOOK_QUEUE_KEY:-}"
+      WEBHOOK_QUEUE_PREVIOUS_KEYS: "${WEBHOOK_QUEUE_PREVIOUS_KEYS:-}"
+      WEBHOOK_RETRY_DELAYS: "${WEBHOOK_RETRY_DELAYS:-5s,15s,1m,5m,15m,1h}"
+      WEBHOOK_TIMEOUT_SECONDS: "${WEBHOOK_TIMEOUT_SECONDS:-10}"
+      WEBHOOK_RETENTION: "${WEBHOOK_RETENTION:-72h}"

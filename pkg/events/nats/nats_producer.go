@@ -1,6 +1,8 @@
 package nats_producer
 
 import (
+	"errors"
+	"strings"
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/gomessguii/logger"
@@ -20,13 +22,16 @@ func NewNatsProducer(
 	natsGlobalEvents []string,
 	loggerWrapper *logger_wrapper.LoggerManager,
 ) producer_interfaces.Producer {
+	if strings.TrimSpace(url) == "" {
+		return &natsProducer{loggerWrapper: loggerWrapper}
+	}
 	conn, err := nats.Connect(url)
 	if err != nil {
-		logger.LogError("Failed to connect to NATS: %v", err)
+		logger.LogError("Failed to connect to configured NATS broker")
 		return &natsProducer{
 			conn:              nil,
-			natsGlobalEnabled: false,
-			natsGlobalEvents:  nil,
+			natsGlobalEnabled: natsGlobalEnabled,
+			natsGlobalEvents:  natsGlobalEvents,
 			loggerWrapper:     loggerWrapper,
 		}
 	}
@@ -48,9 +53,9 @@ func (p *natsProducer) Produce(
 	p.loggerWrapper.GetLogger(userID).LogInfo("[%s] NATS Producer - Starting produce for subject: %s", userID, queueName)
 	p.loggerWrapper.GetLogger(userID).LogInfo("[%s] NATS Producer - Global enabled: %v", userID, p.natsGlobalEnabled)
 
-	if p.conn == nil {
-		p.loggerWrapper.GetLogger(userID).LogWarn("[%s] NATS connection is nil", userID)
-		return nil
+	if natsEnable != "global" && natsEnable != "enabled" { return nil }
+	if p.conn == nil || !p.conn.IsConnected() {
+		return errors.New("NATS broker unavailable")
 	}
 
 	if natsEnable == "global" {
