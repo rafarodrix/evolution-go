@@ -23,6 +23,7 @@ import (
 	"github.com/chai2010/webp"
 	config "github.com/evolution-foundation/evolution-go/pkg/config"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	poll_service "github.com/evolution-foundation/evolution-go/pkg/poll/service"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
 	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
@@ -70,6 +71,7 @@ type SendDataStruct struct {
 	MediaHandle     string
 	AdditionalNodes *[]waBinary.Node
 	ForwardingScore *uint32
+	PollIntent *PollStruct
 }
 
 type QuotedStruct struct {
@@ -120,6 +122,7 @@ type MediaStruct struct {
 }
 
 type PollStruct struct {
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
 	Id           string       `json:"id"`
 	Number       string       `json:"number"`
 	Question     string       `json:"question"`
@@ -374,6 +377,8 @@ type StatusMediaStruct struct {
 }
 
 type MessageSendStruct struct {
+	PollOperation *poll_service.PollOperation `json:"pollOperation,omitempty"`
+	Replayed bool `json:"replayed,omitempty"`
 	Info               types.MessageInfo
 	Message            *waE2E.Message
 	MessageContextInfo *waE2E.ContextInfo
@@ -1529,6 +1534,19 @@ func (s *sendService) sendMediaUrlWithRetry(data *MediaStruct, instance *instanc
 }
 
 func (s *sendService) SendPoll(data *PollStruct, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	if data == nil { return nil, fmt.Errorf("poll data required") }
+	if err := validatePollOptions(data.Question, data.Options, data.MaxAnswer); err != nil { return nil, err }
+	if data.IdempotencyKey != "" {
+		fingerprint,err:=pollRequestFingerprint(data)
+		if err!=nil { return nil,err }
+		polls:=s.whatsmeowService.GetPollService()
+		if polls==nil { return nil,fmt.Errorf("poll storage unavailable") }
+		ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+		existing,err:=polls.FindPollOperation(ctx,instance.Id,data.IdempotencyKey,fingerprint)
+		cancel()
+		if err!=nil { return nil,err }
+		if existing!=nil { return &MessageSendStruct{PollOperation:existing,Replayed:true},nil }
+	}
 	return s.sendPollWithRetry(data, instance, 3)
 }
 
@@ -1548,6 +1566,7 @@ func (s *sendService) sendPollWithRetry(data *PollStruct, instance *instance_mod
 
 		message, err := s.SendMessage(instance, msg, "PollCreationMessage", &SendDataStruct{
 			Id:           data.Id,
+			PollIntent:   data,
 			Number:       data.Number,
 			Quoted:       data.Quoted,
 			Delay:        data.Delay,
@@ -1557,17 +1576,7 @@ func (s *sendService) sendPollWithRetry(data *PollStruct, instance *instance_mod
 		})
 
 		if err != nil {
-			// Check if it's a client disconnection error
-			if strings.Contains(err.Error(), "client disconnected") || strings.Contains(err.Error(), "no active session") {
-				s.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] SendPoll failed due to disconnection on attempt %d/%d: %v", instance.Id, attempt, maxRetries, err)
-				if attempt < maxRetries {
-					waitTime := time.Duration(attempt) * time.Second
-					s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Waiting %v before retry", instance.Id, waitTime)
-					time.Sleep(waitTime)
-					continue
-				}
-			}
-			return nil, err
+			return nil, err // no blind resend after an ambiguous provider call
 		}
 
 		s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] SendPoll successful on attempt %d", instance.Id, attempt)
@@ -1734,6 +1743,7 @@ func mapKeyType(keyType string) string {
 }
 
 func (s *sendService) SendButton(data *ButtonStruct, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	if err := validateInteractiveButtons(data); err != nil { return nil, err }
 	client, err := s.ensureClientConnected(instance.Id)
 	if err != nil {
 		return nil, err
@@ -1850,7 +1860,7 @@ func (s *sendService) SendButton(data *ButtonStruct, instance *instance_model.In
 
 	// MessageSecret (32 random bytes) — required for iOS to render interactive messages.
 	btnMsgSecret := make([]byte, 32)
-	_, _ = crypto_rand.Read(btnMsgSecret)
+	if _, err := crypto_rand.Read(btnMsgSecret); err != nil { return nil, fmt.Errorf("interactive message secret unavailable: %w", err) }
 
 	var msg *waE2E.Message
 	var msgType string
@@ -2245,6 +2255,8 @@ func sectionsToString(data *ListStruct) (string, error) {
 }
 
 func (s *sendService) SendList(data *ListStruct, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	rowIDs, err := interactiveListIDs(data)
+	if err != nil { return nil, err }
 	// Legacy ListMessage format - works on iOS, Android and Web
 	// Matching PAPI Node.js default (non-modern) path exactly
 
@@ -2255,7 +2267,7 @@ func (s *sendService) SendList(data *ListStruct, instance *instance_model.Instan
 
 	// Build sections in legacy ListMessage format
 	var sections []*waE2E.ListMessage_Section
-	for _, sec := range data.Sections {
+	for sectionIndex, sec := range data.Sections {
 		sectionTitle := sec.Title
 		if sectionTitle == "" {
 			sectionTitle = " "
@@ -2266,10 +2278,7 @@ func (s *sendService) SendList(data *ListStruct, instance *instance_model.Instan
 			if rowTitle == "" {
 				rowTitle = " "
 			}
-			rowId := r.RowId
-			if rowId == "" {
-				rowId = fmt.Sprintf("row_%d_%d", i, len(rows))
-			}
+			rowId := rowIDs[sectionIndex][i]
 			rows = append(rows, &waE2E.ListMessage_Row{
 				Title:       proto.String(rowTitle),
 				Description: proto.String(r.Description),
@@ -2295,7 +2304,7 @@ func (s *sendService) SendList(data *ListStruct, instance *instance_model.Instan
 	// Wrap ListMessage in DocumentWithCaptionMessage (Baileys PR #36) so modern WhatsApp renders it.
 	// MessageSecret (32 random bytes) is required for iOS rendering.
 	listMsgSecret := make([]byte, 32)
-	_, _ = crypto_rand.Read(listMsgSecret)
+	if _, err := crypto_rand.Read(listMsgSecret); err != nil { return nil, fmt.Errorf("list message secret unavailable: %w", err) }
 
 	msg := &waE2E.Message{
 		DocumentWithCaptionMessage: &waE2E.FutureProofMessage{
@@ -2770,12 +2779,39 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		sendExtra.AdditionalNodes = data.AdditionalNodes
 	}
 
+	var pollOperation *poll_service.PollOperation
+	if data.PollIntent != nil {
+		polls := s.whatsmeowService.GetPollService()
+		if polls == nil { return nil,fmt.Errorf("poll storage unavailable") }
+		ctx,cancel := context.WithTimeout(context.Background(),5*time.Second)
+		intent:=data.PollIntent
+		if intent.IdempotencyKey!="" {
+			fingerprint,err:=pollRequestFingerprint(intent)
+			if err!=nil { cancel();return nil,err }
+			op,created,err:=polls.ReservePollOperation(ctx,instance.Id,recipient.String(),message,intent.Question,intent.Options,intent.MaxAnswer,intent.IdempotencyKey,fingerprint)
+			cancel()
+			if err!=nil { return nil,err }
+			if !created { return &MessageSendStruct{PollOperation:op,Replayed:true},nil }
+			pollOperation=op
+		} else {
+			err:=polls.PreparePoll(ctx,instance.Id,recipient.String(),message,intent.Question,intent.Options,intent.MaxAnswer)
+			cancel()
+			if err!=nil { return nil,fmt.Errorf("poll intent reservation failed: %w",err) }
+		}
+	}
 	response, err := s.clientPointer[instance.Id].SendMessage(context.Background(), recipient, msg, sendExtra)
 	if err != nil {
 		s.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error sending message: %v", instance.Id, err)
+		if pollOperation!=nil { return &MessageSendStruct{PollOperation:pollOperation},nil }
 		return nil, err
 	}
 
+	if data.PollIntent != nil {
+		ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+		err:=s.whatsmeowService.GetPollService().MarkPollAccepted(ctx,instance.Id,recipient.String(),message)
+		cancel()
+		if err!=nil { s.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Poll acceptance recording failed; intent retained",instance.Id) } else if pollOperation!=nil { pollOperation.State="accepted" }
+	}
 	s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent successfully! ServerID: %d", instance.Id, response.ServerID)
 
 	messageInfo := types.MessageInfo{
@@ -2792,6 +2828,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 	}
 
 	messageSent := &MessageSendStruct{
+		PollOperation: pollOperation,
 		Info:    messageInfo,
 		Message: msg,
 		MessageContextInfo: &waE2E.ContextInfo{

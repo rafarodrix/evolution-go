@@ -2,6 +2,8 @@ package send_handler
 
 import (
 	"encoding/base64"
+	"errors"
+	poll_service "github.com/evolution-foundation/evolution-go/pkg/poll/service"
 	"io"
 	"net/http"
 	"strconv"
@@ -310,7 +312,7 @@ func (s *sendHandler) SendPoll(ctx *gin.Context) {
 		return
 	}
 
-	if data.Number == "" {
+	if data == nil || data.Number == "" {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "phone number is required"})
 		return
 	}
@@ -325,12 +327,24 @@ func (s *sendHandler) SendPoll(ctx *gin.Context) {
 		return
 	}
 
+	if len(data.IdempotencyKey)>128 || strings.TrimSpace(data.IdempotencyKey)!=data.IdempotencyKey {
+		ctx.JSON(http.StatusBadRequest,gin.H{"error":"invalid idempotencyKey"})
+		return
+	}
 	message, err := s.sendMessageService.SendPoll(data, instance)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		if errors.Is(err,poll_service.ErrPollIdempotencyConflict) {
+			ctx.JSON(http.StatusConflict,gin.H{"error":"idempotency key belongs to another request"})
+			return
+		}
+		ctx.JSON(http.StatusServiceUnavailable,gin.H{"error":"poll operation unavailable; consult operation before retrying"})
 		return
 	}
 
+	if message != nil && message.PollOperation != nil && message.PollOperation.State != "accepted" {
+		ctx.JSON(http.StatusAccepted,gin.H{"message":"poll outcome requires reconciliation","data":message})
+		return
+	}
 	ctx.JSON(http.StatusOK, gin.H{"message": "success", "data": message})
 }
 

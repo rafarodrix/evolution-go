@@ -242,6 +242,7 @@ func (r *Routes) AssignRoutes(eng *gin.Engine) {
 		routes.Use(r.authMiddleware.Auth)
 		{
 			routes.GET("/:pollMessageId/results", r.pollHandler.GetPollResults)
+			routes.GET("/operations", r.pollHandler.GetPollOperation)
 		}
 	}
 

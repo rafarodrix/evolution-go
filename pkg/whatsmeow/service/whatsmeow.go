@@ -21,7 +21,6 @@ import (
 	"golang.org/x/image/webp"
 	"google.golang.org/protobuf/proto"
 
-	_ "github.com/lib/pq"
 	"github.com/patrickmn/go-cache"
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
@@ -214,7 +213,7 @@ func (w whatsmeowService) ReconnectClient(instanceId string) error {
 	// Limpar cache de userInfo para esta instância
 	if instance, err := w.instanceRepository.GetInstanceByID(instanceId); err == nil {
 		w.userInfoCache.Delete(instance.Token)
-		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] UserInfo cache cleared for token: %s", instanceId, instance.Token)
+		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] UserInfo cache cleared", instanceId)
 	}
 
 	// Passo 3: Atualizar status no banco
@@ -301,6 +300,65 @@ func (w whatsmeowService) ForceUpdateJid(instanceId string, number string) error
 	return nil
 }
 
+// Shared by every StartClient: a container per call opens a pool that is never
+// closed. Only success is memoized, so a failed creation is retried next call.
+var (
+	sharedAuthContainer   *sqlstore.Container
+	sharedAuthContainerMu sync.Mutex
+)
+
+func (w whatsmeowService) getAuthContainer() (*sqlstore.Container, error) {
+	sharedAuthContainerMu.Lock()
+	defer sharedAuthContainerMu.Unlock()
+
+	if sharedAuthContainer != nil {
+		return sharedAuthContainer, nil
+	}
+
+	var dbLog waLog.Logger
+	if w.config.WaDebug != "" {
+		dbLog = waLog.Stdout("Database", w.config.WaDebug, true)
+	}
+
+	var container *sqlstore.Container
+	var ownDB *sql.DB
+
+	if w.config.PostgresAuthDB != "" {
+		// Reuse the pool main.go opened and capped; a second pool on the same
+		// DSN would raise the connection ceiling.
+		if w.authDB == nil {
+			return nil, fmt.Errorf("POSTGRES_AUTH_DB is set but the auth database pool was not initialized")
+		}
+		container = sqlstore.NewWithDB(w.authDB, "postgres", dbLog)
+	} else {
+		dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open auth database: %w", err)
+		}
+		// Process-wide cap shared by all instances. Fix the DSN before raising it:
+		// modernc ignores _journal_mode and _busy_timeout, so WAL is never enabled.
+		db.SetMaxOpenConns(1)
+		ownDB = db
+		container = sqlstore.NewWithDB(db, "sqlite", dbLog)
+	}
+
+	// Upgrade runs under the mutex: without a deadline, a server that accepts TCP
+	// but never answers would stall every StartClient behind it.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := container.Upgrade(ctx); err != nil {
+		// Close only what this call opened; the Postgres pool belongs to main.
+		if ownDB != nil {
+			_ = ownDB.Close()
+		}
+		return nil, fmt.Errorf("failed to upgrade auth database: %w", err)
+	}
+
+	sharedAuthContainer = container
+	return container, nil
+}
+
 func (w whatsmeowService) StartClient(cd *ClientData) {
 
 	w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Starting websocket connection to Whatsapp for user '%s'", cd.Instance.Id)
@@ -314,27 +372,9 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		}
 	}
 
-	var container *sqlstore.Container
-
-	if w.config.WaDebug != "" {
-		dbLog := waLog.Stdout("Database", w.config.WaDebug, true)
-		if w.config.PostgresAuthDB != "" {
-			container, err = sqlstore.New(context.Background(), "postgres", w.config.PostgresAuthDB, dbLog)
-		} else {
-			dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
-			container, err = sqlstore.New(context.Background(), "sqlite", dsn, dbLog)
-		}
-	} else {
-		if w.config.PostgresAuthDB != "" {
-			container, err = sqlstore.New(context.Background(), "postgres", w.config.PostgresAuthDB, nil)
-		} else {
-			dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
-			container, err = sqlstore.New(context.Background(), "sqlite", dsn, nil)
-		}
-	}
-
+	container, err := w.getAuthContainer()
 	if err != nil {
-		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to create container: %v", cd.Instance.Id, err)
+		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to get auth container: %v", cd.Instance.Id, err)
 		return
 	}
 
@@ -583,7 +623,7 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 
 			// Limpar cache de userInfo para esta instância
 			w.userInfoCache.Delete(cd.Instance.Token)
-			w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] UserInfo cache cleared for token: %s", cd.Instance.Id, cd.Instance.Token)
+			w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] UserInfo cache cleared", cd.Instance.Id)
 
 			cd.Instance.Connected = false
 
@@ -1184,6 +1224,8 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		// Trata o caso especial onde Sender é @lid e SenderAlt é @s.whatsapp.net
 		// Neste caso, devemos inverter: Sender e Chat devem ser @s.whatsapp.net, SenderAlt deve ser @lid
+		// Preserve protocol identities for cryptographic vote decryption before presentation normalization.
+		originalPollEvent := *evt
 		senderStr := evt.Info.Sender.String()
 		senderAltStr := evt.Info.SenderAlt.String()
 		chatStr := evt.Info.Chat.String()
@@ -1268,68 +1310,41 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		referral := extractReferralFromMessage(evt.Message)
 
-		if evt.Message.GetPollUpdateMessage() != nil {
-			fmt.Printf("[POLL DEBUG] 🎯 PollUpdateMessage detected!\n")
-			fmt.Printf("[POLL DEBUG] � BEFORE accessing evt.Info - Sender: %s, Server: %s\n", evt.Info.Sender.String(), evt.Info.Sender.Server)
-			fmt.Printf("[POLL DEBUG] 📍 BEFORE accessing evt.Info - SenderAlt: %s\n", evt.Info.SenderAlt.String())
-			fmt.Printf("[POLL DEBUG] �� mycli.WAClient is nil: %v\n", mycli.WAClient == nil)
-			if mycli.WAClient != nil {
-				fmt.Printf("[POLL DEBUG] ✅ mycli.WAClient is initialized: %s\n", mycli.WAClient.Store.ID)
-			}
-
-			decrypted, err := mycli.clientPointer[mycli.userID].DecryptPollVote(context.Background(), evt)
-			if err != nil {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to decrypt vote: %v", mycli.userID, err)
-			} else {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Selected options in decrypted vote:", mycli.userID)
-				for _, option := range decrypted.SelectedOptions {
-					mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("- %X", option)
-
+		if update := evt.Message.GetPollUpdateMessage(); update != nil && !evt.Info.IsFromMe {
+			pollKey := update.GetPollCreationMessageKey()
+			// The authenticated client and the original message key are mandatory.
+			if pollKey != nil && pollKey.GetID() != "" && mycli.WAClient != nil && mycli.pollService != nil &&
+				(pollKey.GetRemoteJID() == "" || pollKey.GetRemoteJID() == originalPollEvent.Info.Chat.String() || pollKey.GetRemoteJID() == evt.Info.Chat.String()) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				decrypted, err := mycli.WAClient.DecryptPollVote(ctx, &originalPollEvent)
+				if err == nil && decrypted != nil {
+					pollInfo := &types.MessageInfo{ID: pollKey.GetID(), MessageSource: types.MessageSource{Chat: evt.Info.Chat}}
+					vote := poll_service.BuildPollVoteFromEvent(pollInfo, &evt.Info, decrypted, "", mycli.Instance.Id)
+					if err := mycli.pollService.SavePollVote(ctx, vote); err != nil {
+						mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Poll vote storage unavailable", mycli.userID)
+					} else {
+						// The original event carries the vote message ID and authenticated instance.
+						// Consumers must apply timestamp ordering and deduplicate independently.
+						labels, resolveErr := mycli.pollService.ResolvePollOptions(ctx, vote.InstanceID, vote.PollChatJid, vote.PollMessageID, vote.SelectedOptions)
+						dataMap["pollVote"] = map[string]interface{}{
+							"selectedLabels": labels,
+							"optionsResolved": resolveErr == nil,
+							"voterAlternateJid": evt.Info.SenderAlt.String(),
+							"pollMessageId": vote.PollMessageID,
+							"pollChatJid": vote.PollChatJid,
+							"voteMessageId": vote.VoteMessageID,
+							"voterJid": vote.VoterJid,
+							"voterPhone": vote.VoterPhone,
+							"selectedOptions": vote.SelectedOptions,
+							"withdrawn": len(vote.SelectedOptions) == 0,
+							"votedAt": vote.VotedAt,
+						}
+						postMap["data"] = dataMap
+					}
+				} else {
+					mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Poll vote decryption unavailable", mycli.userID)
 				}
-
-				// NOVO: Salvar voto no banco de dados de forma NÃO-INVASIVA
-				if mycli.pollService != nil {
-					go func() {
-						defer func() {
-							if r := recover(); r != nil {
-								mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Panic ao salvar voto: %v", mycli.userID, r)
-							}
-						}()
-
-						pollKey := evt.Message.GetPollUpdateMessage().GetPollCreationMessageKey()
-						if pollKey == nil {
-							mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] PollCreationMessageKey not found", mycli.userID)
-							return
-						}
-
-						pollInfo := &types.MessageInfo{
-							ID: pollKey.GetID(),
-							MessageSource: types.MessageSource{
-								Chat: evt.Info.Chat, // Usar o chat do evento atual
-							},
-						}
-
-						// Construir modelo de voto usando helper seguro
-						// evt.Info já passou pelo JID swap, então Sender = número real
-						pollVote := poll_service.BuildPollVoteFromEvent(
-							pollInfo,
-							&evt.Info,
-							decrypted,
-							"", // CompanyID não disponível no MyClient, será vazio
-							mycli.Instance.Id,
-						)
-
-						// Salvar no banco com timeout de segurança
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						defer cancel()
-
-						if err := mycli.pollService.SavePollVote(ctx, pollVote); err != nil {
-							mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to save poll vote to database: %v", mycli.userID, err)
-						} else {
-							mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Poll vote saved to database successfully", mycli.userID)
-						}
-					}()
-				}
+				cancel()
 			}
 		}
 
@@ -1641,8 +1656,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		// Detecta cliques em botões e emite evento separado "ButtonClick"
 		// Suporta 3 formatos: ButtonsResponseMessage, InteractiveResponseMessage (NativeFlow), TemplateButtonReplyMessage
 		var buttonClickData map[string]interface{}
+		var originalMessageID string
 
 		if resp := evt.Message.GetButtonsResponseMessage(); resp != nil {
+			originalMessageID = resp.GetContextInfo().GetStanzaID()
 			// Legacy buttons response
 			buttonClickData = map[string]interface{}{
 				"buttonId":   resp.GetSelectedButtonID(),
@@ -1651,6 +1668,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			}
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Button click detected (legacy): buttonId=%s, buttonText=%s", mycli.userID, resp.GetSelectedButtonID(), resp.GetSelectedDisplayText())
 		} else if resp := evt.Message.GetInteractiveResponseMessage(); resp != nil {
+			originalMessageID = resp.GetContextInfo().GetStanzaID()
 			// NativeFlow interactive response (quick_reply, cta_url, cta_call, cta_copy)
 			if nf := resp.GetNativeFlowResponseMessage(); nf != nil {
 				buttonId := ""
@@ -1677,6 +1695,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Button click detected (native_flow): name=%s, buttonId=%s, buttonText=%s", mycli.userID, nf.GetName(), buttonId, buttonText)
 			}
 		} else if resp := evt.Message.GetTemplateButtonReplyMessage(); resp != nil {
+			originalMessageID = resp.GetContextInfo().GetStanzaID()
 			// Template button reply
 			buttonClickData = map[string]interface{}{
 				"buttonId":   resp.GetSelectedID(),
@@ -1685,6 +1704,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			}
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Button click detected (template): buttonId=%s, buttonText=%s", mycli.userID, resp.GetSelectedID(), resp.GetSelectedDisplayText())
 		} else if resp := evt.Message.GetListResponseMessage(); resp != nil {
+			originalMessageID = resp.GetContextInfo().GetStanzaID()
 			// List response (single select)
 			buttonClickData = map[string]interface{}{
 				"buttonId":    resp.GetSingleSelectReply().GetSelectedRowID(),
@@ -1696,7 +1716,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 
 		// Se detectou clique em botão, emite evento separado "ButtonClick"
-		if buttonClickData != nil {
+		if buttonClickData != nil && !evt.Info.IsFromMe {
 			buttonClickMap := map[string]interface{}{
 				"event": "ButtonClick",
 				"data": map[string]interface{}{
@@ -1707,6 +1727,8 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					"jid":        dataMap["Sender"],
 					"pushName":   dataMap["PushName"],
 					"messageId":  dataMap["ID"],
+					"originalMessageId": originalMessageID,
+					"senderAlternateJid": evt.Info.SenderAlt.String(),
 					"chat":       dataMap["Chat"],
 					"fromMe":     dataMap["FromMe"],
 					"timestamp":  evt.Info.Timestamp.Unix(),
@@ -2806,9 +2828,11 @@ func NewWhatsmeowService(
 	mediaStorage storage_interfaces.MediaStorage,
 	natsProducer producer_interfaces.Producer,
 	loggerWrapper *logger_wrapper.LoggerManager,
+	pollDB ...*sql.DB,
 ) WhatsmeowService {
-	// Inicializar PollService de forma segura
-	pollSvc := poll_service.NewPollService(authDB, loggerWrapper)
+	var usersDB *sql.DB
+	if len(pollDB) == 1 { usersDB = pollDB[0] }
+	pollSvc := poll_service.NewPollService(usersDB, loggerWrapper)
 
 	return &whatsmeowService{
 		instanceRepository: instanceRepository,
